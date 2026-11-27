@@ -17,7 +17,15 @@ Runs the real collectives through torchrun:
 - the engine's layer-1 count check passes on identical supports and REFUSES
   (raises, no collective mismatch) on diverged ones;
 - the rank-split histogram-allreduce gate: both ranks refuse
-  loudly instead of splitting collective participation.
+  loudly instead of splitting collective participation;
+- the concurrent two-slice schedule: under its configuration, twin-mode
+  prepare() builds a PAIR of high-priority groups with two allreduce
+  streams and a side stream (any other configuration keeps one twin and
+  no streams), and each slice's allreduce runs on its own twin — bitwise
+  equal to the serial choreography on values and the dense buffer over a
+  support sweep (k == 0, 1, 2, odd, sparse), on repeated calls reusing
+  the persistent buffer, and through launch_compact() joined or consumed
+  range by range off another stream.
 
 Run: python tests/test_backend_dist.py   (re-execs itself under torchrun)
 """
@@ -35,6 +43,8 @@ SGA_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, SGA_ROOT)
 
 from sga import backend_timer
+from sga.backends.aligned_ranges import (AlignedRange, build_aligned_ranges,
+                                         validate_aligned_ranges)
 from sga.backends.nccl_pipelined_index import NcclPipelinedIndexBackend
 from sga.backends.torch_pipelined_index import TorchPipelinedIndexBackend
 from sga.backends.torch_pipelined_mask import TorchPipelinedMaskBackend
@@ -422,6 +432,233 @@ def main():
         comm_group=group))
     assert len(masks) == 1 and masks[0].numel() == 1024
     dist.barrier()
+
+    # --- concurrent two-slice schedule on the twin pair -------------------
+    # Under the concurrent schedule's configuration, prepare() builds the
+    # twin PAIR with its streams; any other configuration keeps one twin
+    # and no streams. Every leg compares bitwise against the serial
+    # choreography on the same inputs.
+    _seed(sga_backend_high_priority_group=True, sga_backend_layout="er",
+          sga_backend_schedule="concurrent")
+    conc = TorchPipelinedIndexBackend()
+    assert conc.schedule_request == "concurrent"
+    assert conc.resolved_schedule == "serial"        # nothing prepared yet
+    conc.prepare(group, device=device)
+    conc.prepare(group, device=device)               # idempotent
+    assert conc.resolved_schedule == "concurrent"
+    twins = (conc._twins[group], conc._twin_alt[group])
+    world_ranks = dist.get_process_group_ranks(group)
+    assert twins[0] is not twins[1]
+    assert all(dist.get_backend(t) == "nccl"
+               and dist.get_process_group_ranks(t) == world_ranks
+               for t in twins)
+    assert len(conc._ar_streams) == 2 and conc._side is not None
+
+    # any other configuration keeps the single-twin attach state — no
+    # second twin, no streams — and resolves to serial
+    _seed(sga_backend_high_priority_group=True, sga_backend_layout="er",
+          sga_backend_schedule="concurrent",
+          sga_backend_emission="writeback")
+    solo = TorchPipelinedIndexBackend()
+    solo.prepare(group, device=device)
+    assert len(solo._twins) == 1 and solo._twin_alt == {}
+    assert solo._ar_streams is None and solo._side is None
+    assert solo.resolved_schedule == "serial"
+    del solo
+
+    def _share(backend):
+        """Let ``backend`` ride the pair ``conc`` prepared."""
+        backend._twins, backend._twin_alt = conc._twins, conc._twin_alt
+        backend._ar_streams, backend._side = conc._ar_streams, conc._side
+        return backend.resolve_schedule()
+
+    # on a shared pair the request alone decides between the schedules
+    _seed(sga_backend_high_priority_group=True, sga_backend_layout="er")
+    ser = TorchPipelinedIndexBackend()
+    assert _share(ser) == "serial"                   # not requested
+    _seed(sga_backend_high_priority_group=True, sga_backend_layout="er",
+          sga_backend_schedule="concurrent")
+    single = TorchPipelinedIndexBackend()           # one twin injected only
+    single._twins[group] = twins[0]
+    single._ar_streams, single._side = conc._ar_streams, conc._side
+    assert single.resolve_schedule() == "serial"
+
+    def _exact_k(coords):
+        """Support selecting exactly ``coords`` (distinct)."""
+        m = torch.zeros(n, dtype=torch.uint8)
+        m[torch.tensor(coords, dtype=torch.long)] = 1
+        return BucketSupport(m.to(device))
+
+    odd = torch.randperm(n, generator=torch.Generator().manual_seed(31))
+    a, b = _vec(100), _vec(101)
+
+    def _agree(sup, fac, reduce, expected, key, vec=local):
+        """One call on ``conc`` and one on ``ser`` from identical inputs:
+        values and dense buffer agree bitwise with each other and with
+        ``expected`` (the full-buffer ground truth)."""
+        g_c, g_s = vec.clone(), vec.clone()
+        out_c = conc.allreduce_sparse(g_c, sup, group, fac, reduce, key=key)
+        out_s = ser.allreduce_sparse(g_s, sup, group, fac, reduce, key=key)
+        torch.cuda.synchronize()
+        act = sup.mask_u8 > 0
+        assert out_c.numel() == sup.idx.numel() == out_s.numel(), key
+        assert torch.equal(out_c, out_s), f"schedules differ (key {key})"
+        assert torch.equal(out_c, expected[act]), f"values wrong (key {key})"
+        assert torch.equal(g_c, g_s), f"dense buffer differs (key {key})"
+        assert torch.equal(g_c[~act], vec[~act]), f"residual (key {key})"
+        assert torch.equal(g_c[act], torch.zeros_like(g_c[act])), \
+            f"selected coords must be ZERO after the pack (key {key})"
+        return out_c
+
+    # support sweep: the 25% support, k == 0, k == 1, k == 2, k == 2 inside
+    # the first block, a small odd k, and a sparse odd k
+    sweep = (support, _exact_k([]), _exact_k([4321]), _exact_k([777, 6500]),
+             _exact_k([10, 900]), _exact_k([777, 4321, 6500]),
+             _exact_k([10, 2000, 4096, 6000, 8191]),
+             _exact_k(odd[:2051].sort().values.tolist()))
+    for i, sup in enumerate(sweep):
+        _agree(sup, factor, op, (a + b) * factor, 50 + i)
+    # the payload scale and the reduce op ride both schedules alike
+    _agree(support, 1.0, op, a + b, 60)
+    _agree(support, 1.0, dist.ReduceOp.AVG, (a + b) / 2, 61)
+
+    # one injected twin, or a group the pair was never built for, runs the
+    # serial choreography to the same end state
+    for name, backend, comm in (("single twin", single, group),
+                                ("unprepared group", conc, None)):
+        g = local.clone()
+        out = backend.allreduce_sparse(g, support, comm, factor, op, key=62)
+        torch.cuda.synchronize()
+        assert torch.equal(out, expected_selected[active]), name
+        assert torch.equal(g[~active], local[~active]), name
+        assert torch.equal(g[active], torch.zeros_like(g[active])), name
+
+    def _handle_matches(backend, sup, key):
+        """launch_compact().join() is allreduce_sparse() on fresh inputs."""
+        g_h, g_a = local.clone(), local.clone()
+        handle = backend.launch_compact(g_h, sup, group, factor, op, key=key)
+        values = handle.join()
+        out = backend.allreduce_sparse(g_a, sup, group, factor, op,
+                                       key=key + 1)
+        torch.cuda.synchronize()
+        assert values is handle.values
+        assert torch.equal(values, out) and torch.equal(g_h, g_a), \
+            backend.resolved_schedule
+        return handle
+
+    # the handle carries the equal-k bounds, per-slice events and the
+    # aligned ranges, whichever schedule ran
+    k = support.idx.numel()
+    equal_k = ((0, k // 2), (k // 2, k))
+    cut = int(support.idx[k // 2]) // 1024 * 1024
+    for backend in (conc, ser):
+        handle = _handle_matches(backend, support, 70)
+        assert handle.bounds == equal_k
+        assert len(handle.ar_done) == 2
+        assert all(e is not None for e in handle.ar_done)
+        assert handle.side_done is not None
+        assert handle.ranges == build_aligned_ranges(support, equal_k)
+        validate_aligned_ranges(handle.ranges, support, equal_k)
+        assert handle.ranges == (AlignedRange(0, k // 2, 0, cut, (0,)),
+                                 AlignedRange(k // 2, k, cut, n, (0, 1)))
+
+    # empty launch: no device work, no events, one dependency-free range
+    g_e = local.clone()
+    h_empty = conc.launch_compact(g_e, sweep[1], group, factor, op, key=71)
+    assert h_empty.values.numel() == 0
+    assert h_empty.bounds == () and h_empty.ar_done == ()
+    assert h_empty.side_done is None and h_empty.join() is h_empty.values
+    torch.cuda.synchronize()
+    assert torch.equal(g_e, local)
+    assert h_empty.ranges == (AlignedRange(0, 0, 0, n, ()),)
+    # k == 1: slice 0 stays empty (no allreduce, no event); the ranges
+    # refuse the empty slice
+    h_one = _handle_matches(conc, sweep[2], 72)
+    assert h_one.bounds == ((0, 0), (0, 1))
+    assert h_one.ar_done[0] is None and h_one.ar_done[1] is not None
+    try:
+        h_one.ranges
+        raise AssertionError("ranges accepted an empty slice")
+    except ValueError as e:
+        assert "at least one selected" in str(e), e
+    # k == 2 inside the first block: the range before slice 1 is empty
+    h_two = _handle_matches(conc, sweep[4], 74)
+    try:
+        h_two.ranges
+        raise AssertionError("ranges accepted an empty range")
+    except ValueError as e:
+        assert "empty or unaligned" in str(e), e
+
+    # a consumer on its own stream waits only on a range's contributing
+    # events and then reads that range's values and dense coordinates:
+    # identical to the joined path. The ranges are derived before the
+    # launch, so nothing synchronizes the device in between.
+    nb = 1 << 22
+    big_mask = (torch.rand(nb, generator=torch.Generator().manual_seed(41))
+                < 0.25).to(torch.uint8)
+    big = BucketSupport(big_mask.to(device))
+    kb = big.idx.numel()
+    big_ranges = build_aligned_ranges(big, ((0, kb // 2), (kb // 2, kb)))
+    big_a = torch.randn(nb, generator=torch.Generator().manual_seed(100)).to(device)
+    big_b = torch.randn(nb, generator=torch.Generator().manual_seed(101)).to(device)
+    big_local = big_a if rank == 0 else big_b
+    _agree(big, factor, op, (big_a + big_b) * factor, 75, vec=big_local)
+
+    def _range_reads_match(backend, key):
+        g_h = big_local.clone()
+        handle = backend.launch_compact(g_h, big, group, factor, op, key=key)
+        consumer = torch.cuda.Stream()
+        got_vals, got_dense = [], []
+        with torch.cuda.stream(consumer):
+            for r in big_ranges:
+                for p in r.wait_slices:
+                    consumer.wait_event(handle.ar_done[p])
+                got_vals.append(handle.values[r.lo:r.hi].clone())
+                got_dense.append(g_h[r.dense_lo:r.dense_hi].clone())
+        consumer.synchronize()
+        g_a = big_local.clone()
+        out = backend.allreduce_sparse(g_a, big, group, factor, op,
+                                       key=key + 1)
+        torch.cuda.synchronize()
+        assert torch.equal(torch.cat(got_vals), out)
+        assert torch.equal(torch.cat(got_dense), g_a)
+
+    _range_reads_match(conc, 76)
+    _range_reads_match(ser, 78)
+
+    # the call joins before returning: its result is readable on the
+    # calling stream with no further synchronization
+    g_j = local.clone()
+    out = conc.allreduce_sparse(g_j, support, group, factor, op, key=79)
+    seen_vals, seen_dense = out.clone(), g_j.clone()
+    torch.cuda.synchronize()
+    assert torch.equal(seen_vals, expected_selected[active])
+    assert torch.equal(seen_dense[~active], local[~active])
+    assert torch.equal(seen_dense[active], torch.zeros_like(seen_dense[active]))
+
+    # repeated calls reuse the persistent buffer: the capacity object stays
+    # and every call returns that call's own values
+    kept = None
+    for call, sup in enumerate((support, sweep[6], sweep[7])):
+        vec = torch.randn(n, generator=torch.Generator().manual_seed(
+            300 + 2 * call + rank)).to(device)
+        other = torch.randn(n, generator=torch.Generator().manual_seed(
+            300 + 2 * call + 1 - rank)).to(device)
+        g = vec.clone()
+        out = conc.allreduce_sparse(g, sup, group, factor, op, key=80)
+        torch.cuda.synchronize()
+        act = sup.mask_u8 > 0
+        assert torch.equal(out, ((vec + other) * factor)[act]), call
+        assert torch.equal(g[~act], vec[~act]), call
+        assert torch.equal(g[act], torch.zeros_like(g[act])), call
+        assert kept is None or conc._gather_bufs[80] is kept
+        kept = conc._gather_bufs[80]
+
+    if rank == 0:
+        print("ok: twin-pair concurrent schedule — bitwise equal to serial "
+              "on values and dense buffer (k in {0, 1, 2, odd, sparse}; "
+              "factor 1.0; AVG), launch_compact joined and range-wise, "
+              "repeated calls reuse the buffer")
 
     # --- backend_timer on: identical results + records ------
     # The instrument must not change what the backend computes

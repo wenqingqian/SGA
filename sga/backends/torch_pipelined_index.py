@@ -10,7 +10,8 @@ One backend, two transport modes chosen by ``high_priority_group``:
 - ``true``: collectives run on a twin NCCL process group over the same
   ranks created with ``ProcessGroupNCCL.Options(is_high_priority_stream=
   True)`` — the legacy ``pipelined_idx_sorted`` transport (compact payloads
-  do not queue behind the training stream's communicator).
+  do not queue behind the training stream's communicator). The
+  ``concurrent`` schedule below adds a second twin.
 
 EMISSION (``sga_backend_emission``, default ``auto`` -> compact here):
 how the sparse allreduce hands its result to the optimizer.
@@ -47,6 +48,25 @@ historical routing): which index form this backend transports.
   the LAYOUT (never by block_size directly): a block-structured
   selection may legitimately transport as elements (eb).
 
+SCHEDULE (``schedule_request`` -> ``resolved_schedule``, serial|
+concurrent): how the compact element path orders the per-slice packs and
+allreduces. ``concurrent`` is taken only when it is requested, the twin
+pair and its streams are prepared, emission is compact, the layout is
+er/eb and ``index_slices == 2``; every other state resolves to
+``serial``. ``prepare()`` builds the pair and the streams only under
+that configuration.
+
+- ``serial``: one allreduce in flight. Slice i+1's pack on the calling
+  stream overlaps slice i's transfer, and every slice rides the same
+  twin — a transfer starts only once the previous one finished.
+- ``concurrent``: the selected set splits evenly, ``[(0, k//2), (k//2,
+  k)]``. Slice 0 is packed on the calling stream and slice 1 on the side
+  stream; slice p's allreduce runs on twin p from allreduce stream p.
+  Both transfers are in flight together and the calling stream joins
+  them once both are enqueued. Its costs are a second twin resident per
+  GPU for the life of the process and the pair's fixed creation order
+  on every rank.
+
 Twin-mode runtime gates (probed via the optional ``validate_runtime`` /
 ``prepare`` hooks, only active when ``high_priority_group`` is true):
 
@@ -54,17 +74,19 @@ Twin-mode runtime gates (probed via the optional ``validate_runtime`` /
   ``new_group`` is a world collective every rank must enter in one
   deterministic global order; provable only under a single DP-CP group
   spanning the whole world (see ``validate_runtime``).
-- Resume runs are refused on memory grounds (override:
+- Resume runs are refused on memory grounds: the resident twin
+  communicators, one or a pair (override:
   ``SGA_ALLOW_RESUME_PIPELINED=1`` on hardware with headroom; the
   plain-group mode needs no override — turn this backend's
   ``high_priority_group`` off instead).
 
 The twin group is created EAGERLY by ``prepare()`` at attach time —
-symmetrically on every rank, BEFORE the training loop's allocator
-expansion — and finished with a dummy warmup allreduce pair (one op sized
-at/above the largest production slice, one 1-element op) so every lazily
-created NCCL structure (transport connects, channel buffers, the priority
-stream) is built at the process's cleanest memory moment.
+symmetrically on every rank, the concurrent pair always as index 0 then
+index 1, BEFORE the training loop's allocator expansion — and each twin
+is finished with a dummy warmup allreduce pair (one op sized at/above the
+largest production slice, one 1-element op) so every lazily created NCCL
+structure (transport connects, channel buffers, the priority stream) is
+built at the process's cleanest memory moment.
 ``SGA_COMM_WARMUP=0`` disables the warmup (diagnostics / emergency
 bypass); it must be set identically on every rank.
 """
@@ -74,6 +96,7 @@ import os
 import torch
 
 from sga.backends import COMM_WARMUP_ENV, RESUME_OVERRIDE_ENV
+from sga.backends.aligned_ranges import build_aligned_ranges
 from sga.config import get_args
 from sga.kernels import (gather_selected_blocks, pack_selected,
                          scatter_selected, scatter_selected_blocks)
@@ -98,6 +121,71 @@ _WARMUP_ENV = COMM_WARMUP_ENV
 # index_slices=2): with index_slices=1 the largest production slice is
 # ~16M elems and the first real allreduce exceeds this warmup op.
 _TWIN_WARMUP_ELEMS = 8 << 20
+# Schedule names: the vocabulary of ``schedule_request`` and
+# ``resolved_schedule``.
+_SCHEDULES = ("serial", "concurrent")
+# Slices the concurrent schedule runs, twins per pair, and allreduce
+# streams built with them.
+_CONCURRENT_SLICES = 2
+# Resolved element layouts; 'auto' cannot tell the element path from the
+# block path at prepare() time.
+_ELEMENT_LAYOUTS = ("er", "eb")
+
+
+def _record(stream):
+    """Event recorded on ``stream``; None when ``stream`` is None."""
+    if stream is None:
+        return None
+    event = torch.cuda.Event()
+    event.record(stream)
+    return event
+
+
+class CompactLaunch:
+    """One launched compact sparse allreduce, not yet joined.
+
+    ``values`` is the ``buf[:k]`` view and ``bounds[p]`` slice p's
+    ``[lo, hi)`` segment of it. ``ar_done[p]`` completes once slice p's
+    pack and allreduce are done (None for an empty slice);
+    ``side_done`` once the side stream's work is done (None when none
+    ran). Events are recorded on the stream that produced the data, and
+    a slice's pack zeroes its selected coordinates of the dense grad
+    buffer on the stream that packed it: a consumer on another stream
+    waits on the events it depends on before reading ``values`` or the
+    dense buffer.
+    """
+
+    __slots__ = ("values", "bounds", "ar_done", "side_done", "_support",
+                 "_ranges")
+
+    def __init__(self, values, bounds, ar_done, side_done, support):
+        self.values = values
+        self.bounds = bounds
+        self.ar_done = ar_done
+        self.side_done = side_done
+        self._support = support
+        self._ranges = None
+
+    @property
+    def ranges(self) -> tuple:
+        """Aligned dense ranges covering the bucket (an empty launch: one
+        dependency-free range). Reading them synchronizes the device for
+        the cut coordinates; raises ValueError when a slice or a range is
+        empty."""
+        if self._ranges is None:
+            self._ranges = build_aligned_ranges(self._support, self.bounds)
+        return self._ranges
+
+    def join(self):
+        """Order the current stream after every event; return ``values``."""
+        events = tuple(e for e in self.ar_done if e is not None)
+        if self.side_done is not None:
+            events += (self.side_done,)
+        if events:
+            stream = torch.cuda.current_stream()
+            for event in events:
+                stream.wait_event(event)
+        return self.values
 
 
 class TorchPipelinedIndexBackend:
@@ -140,6 +228,13 @@ class TorchPipelinedIndexBackend:
         if not isinstance(s, int) or isinstance(s, bool) or s < 1:
             raise ValueError(f"index_slices must be an int >= 1, got {s!r}")
         self._slices = s
+        request = getattr(args, "sga_backend_schedule", None) or _SCHEDULES[0]
+        if request not in _SCHEDULES:
+            raise ValueError(
+                f"sga_backend_schedule must be serial|concurrent "
+                f"(got {request!r})")
+        self.schedule_request = request
+        self.resolved_schedule = _SCHEDULES[0]
         self._gather_bufs: dict = {}  # bucket key -> persistent compact buffer
         # comm_group -> twin high-priority group. Keyed by the group OBJECT
         # with a strong reference held on both sides (an id() key could
@@ -147,12 +242,44 @@ class TorchPipelinedIndexBackend:
         # id). Populated only by prepare() — eagerly, never inside the sync
         # path, and only in twin mode.
         self._twins: dict = {}
+        # comm_group -> the pair's second twin, set by prepare() next to
+        # the primary in _twins.
+        self._twin_alt: dict = {}
+        # Allreduce streams (one per slice) and the side stream, built by
+        # prepare() together with the pair; None before that.
+        self._ar_streams = None
+        self._side = None
+
+    # ------------------------------------------------------------- schedule
+
+    def resolve_schedule(self) -> str:
+        """Re-evaluate ``resolved_schedule`` from the backend's current
+        state and return it. ``prepare()`` does this itself; call it after
+        wiring twins or streams in by hand."""
+        self.resolved_schedule = self._resolve(
+            any(g in self._twins for g in self._twin_alt))
+        return self.resolved_schedule
+
+    def _concurrent_configured(self) -> bool:
+        """The request and the config-side prerequisites hold: the only
+        state under which prepare() builds the pair."""
+        return (self.schedule_request == "concurrent"
+                and self.emission == "compact"
+                and self.layout in _ELEMENT_LAYOUTS
+                and self._slices == _CONCURRENT_SLICES)
+
+    def _resolve(self, pair_ready: bool) -> str:
+        """The schedule for a group whose pair is (not) in place."""
+        streams = self._ar_streams is not None and self._side is not None
+        concurrent = self._concurrent_configured() and pair_ready and streams
+        return "concurrent" if concurrent else "serial"
 
     # ------------------------------------------------- transport selection
 
     def prepare(self, comm_group, device=None) -> None:
-        """Eagerly create the twin high-priority NCCL group (twin mode only)
-        and force its lazy NCCL setup now.
+        """Eagerly create the twin high-priority NCCL group (twin mode
+        only) and force its lazy NCCL setup now; under the concurrent
+        schedule's configuration also its second twin and the streams.
 
         Optional engine hook, called once per distinct DP-CP group at attach
         time — symmetrically on every rank (DDP attaches identically
@@ -170,35 +297,57 @@ class TorchPipelinedIndexBackend:
         if (torch.distributed.is_available()
                 and torch.distributed.is_initialized()
                 and torch.distributed.get_backend(comm_group) == "nccl"):
-            from torch.distributed import ProcessGroupNCCL
-
             dev = device if device is not None else torch.device(
                 "cuda", torch.cuda.current_device())
             if dev.type != "cuda":
                 raise ValueError(
                     f"twin NCCL group needs a cuda device, got {dev}")
-            opts = ProcessGroupNCCL.Options()
-            opts.is_high_priority_stream = True
-            ranks = torch.distributed.get_process_group_ranks(comm_group)
-            twin = torch.distributed.new_group(
-                ranks=ranks, backend="nccl", pg_options=opts, device_id=dev)
             flag = os.environ.get(_WARMUP_ENV, "1")  # exactly "1" enables
-            if flag == "1":
-                self._warm_up_twin(twin, dev, flag)
-            elif torch.distributed.get_rank() == 0:
+            rank = torch.distributed.get_rank()
+            ranks = torch.distributed.get_process_group_ranks(comm_group)
+
+            def new_twin(index: int):
+                opts = torch.distributed.ProcessGroupNCCL.Options()
+                opts.is_high_priority_stream = True
+                twin = torch.distributed.new_group(
+                    ranks=ranks, backend="nccl", pg_options=opts,
+                    device_id=dev)
+                if flag == "1":
+                    self._warm_up_twin(twin, dev, flag, index)
+                return twin
+
+            # Only after a successful warmup: a half-initialized twin that
+            # later collectives could pick up is strictly worse than dying
+            # at attach.
+            self._twins[comm_group] = new_twin(0)
+            if flag != "1" and rank == 0:
                 print(f"[SGA] WARNING: {_WARMUP_ENV}={flag} disables the "
                       "twin-PG warmup; the backend stays pipelined and "
                       "NCCL lazy init at first collective is back in "
                       "effect (diagnostic bypass)",
                       flush=True)
+            # Twin 1 strictly after twin 0 on every rank. The gate is
+            # config-derived, so no rank can diverge in the creation order.
+            if self._concurrent_configured():
+                self._twin_alt[comm_group] = new_twin(1)
+                self._ar_streams = tuple(torch.cuda.Stream(device=dev)
+                                         for _ in range(_CONCURRENT_SLICES))
+                self._side = torch.cuda.Stream(device=dev)
+                if rank == 0:
+                    print("[SGA] torch_pipelined_index schedule={} "
+                          "(request={}, emission={}, layout={}, "
+                          "index_slices={})".format(
+                              self.resolve_schedule(), self.schedule_request,
+                              self.emission, self.layout, self._slices),
+                          flush=True)
+                else:
+                    self.resolve_schedule()
         else:
-            twin = comm_group
-        # Only after a successful warmup: a half-initialized twin that later
-        # collectives could pick up is strictly worse than dying at attach.
-        self._twins[comm_group] = twin
+            self._twins[comm_group] = comm_group
 
-    def _warm_up_twin(self, twin, device, flag) -> None:
-        """Build every lazily-created NCCL structure at attach time.
+    def _warm_up_twin(self, twin, device, flag, index: int) -> None:
+        """Build every lazily-created NCCL structure of twin ``index`` at
+        attach time.
 
         new_group creates only the comm object: transport connects, channel
         buffers, and the priority stream appear at the FIRST collective.
@@ -225,7 +374,7 @@ class TorchPipelinedIndexBackend:
                 "memory-safe path is high_priority_group: false") from e
         if rank == 0:
             free1, total = torch.cuda.mem_get_info(device)
-            print(f"[SGA] twin-PG warmup on {device} "
+            print(f"[SGA] twin-PG[{index}] warmup on {device} "
                   f"({_WARMUP_ENV}={flag}): "
                   f"{(free0 - free1) / 2**20:.0f}MB free-memory delta "
                   "during warmup "
@@ -267,8 +416,9 @@ class TorchPipelinedIndexBackend:
                  "data-parallel groups and per-rank expert bucket counts "
                  "diverge)")
         # Resume (checkpoint tracker present) is refused on memory grounds:
-        # the twin communicator costs ~330MB of permanent residency per GPU,
-        # and a resume run's checkpoint-load/first-step steady state leaves
+        # the twin communicators — one, or a pair under the concurrent
+        # schedule — stay resident per GPU for the life of the process, and
+        # a resume run's checkpoint-load/first-step steady state leaves
         # less than that. Fresh runs are unaffected. The plain-group mode
         # (high_priority_group: false) is the resume path; set
         # SGA_ALLOW_RESUME_PIPELINED=1 to override on hardware with headroom.
@@ -279,8 +429,8 @@ class TorchPipelinedIndexBackend:
                 and os.environ.get(_RESUME_OVERRIDE_ENV, "0") != "1"):
             raise ValueError(
                 "torch_pipelined_index with high_priority_group: true does "
-                "not support resume runs on this memory budget (twin-PG "
-                "residency does not fit; load dir "
+                "not support resume runs on this memory budget (the "
+                "resident twin communicators do not fit; load dir "
                 f"{load!r} has a checkpoint tracker). Set this backend's "
                 "high_priority_group to false for resume, or set "
                 f"{_RESUME_OVERRIDE_ENV}=1 to override on hardware with "
@@ -422,24 +572,43 @@ class TorchPipelinedIndexBackend:
                 bucket=key,
                 k=getattr(support, "n_selected", None))
 
+    def _check_int32_bucket(self, grad_data, key) -> None:
+        # int32 canonical indices: refuse oversized buckets loudly instead
+        # of wrapping silently.
+        if grad_data.numel() >= 2 ** 31:
+            raise ValueError(
+                f"int32 support indices assume < 2^31 bucket elements, "
+                f"got {grad_data.numel()} (bucket key {key})"
+            )
+
+    def _call_layout(self, support) -> str:
+        """The dispatch layout of a call: bb rides the block path, er/eb
+        the element path — never keyed off block_size directly (eb is
+        block selection transported as elements). 'auto' resolves from the
+        support's own block granularity (the same ground truth the
+        selection wrote)."""
+        layout = self.layout
+        if layout == "auto":
+            layout = "er" if support.block_size == 1 else "bb"
+        return layout
+
+    def _factor(self, gradient_scaling_factor, reduce_op) -> float:
+        """Payload scale of a call: the SUM factor when it is not 1.0."""
+        if (reduce_op == torch.distributed.ReduceOp.SUM
+                and gradient_scaling_factor != 1.0):
+            return float(gradient_scaling_factor)
+        return 1.0
+
     def _allreduce_sparse_impl(self, grad_data: torch.Tensor, support,
                                comm_group, gradient_scaling_factor: float,
                                reduce_op, key: int):
         """Sparse allreduce of ``grad_data`` at ``support.idx`` positions —
         the contract is conditional on the resolved ``self.emission``.
 
-        COMPACT EMISSION: returns the communicated values view.
-
-        ``support`` is a ``sga.support.BucketSupport``; ``key`` identifies
-        the owning bucket state for the persistent gather buffer. The fused
-        pack kernel gathers ``grad_data[idx]`` into that buffer (scaled by
-        ``gradient_scaling_factor`` when the reduce op is SUM — payload-only
-        math, never the whole buffer) AND zeroes those positions of
-        ``grad_data`` in the same pass; the allreduce runs on the buffer and
-        the result stays there. The return value is ``buf[:k]`` — valid
-        until this bucket's next pack; an empty tensor when nothing was
-        selected (k == 0), still a Tensor so the engine can distinguish
-        compact zero-selection from a writeback backend's None.
+        COMPACT EMISSION: returns the joined values view of
+        ``launch_compact`` — a Tensor even at k == 0, so the engine can
+        distinguish compact zero-selection from a writeback backend's
+        None.
 
         WRITEBACK EMISSION: pure-read gather (``grad_data`` is never
         zeroed), payload-only scale, pipelined allreduce, then the reduced
@@ -447,74 +616,172 @@ class TorchPipelinedIndexBackend:
         (also at k == 0); the engine treats None as the writeback
         signature and keeps clip/grad_correct on the masked paths.
         """
-        # int32 canonical indices: refuse oversized buckets loudly instead
-        # of wrapping silently (buckets ~40M elements today, 2^31 is far).
-        if grad_data.numel() >= 2 ** 31:
-            raise ValueError(
-                f"int32 support indices assume < 2^31 bucket elements, "
-                f"got {grad_data.numel()} (bucket key {key})"
-            )
-        # Layout-driven dispatch: bb rides the block path,
-        # er/eb the element path — never keyed off block_size directly
-        # (eb is block selection transported as elements). 'auto' belts
-        # resolve from the support's own block granularity (the same
-        # ground truth the selection wrote).
-        layout = self.layout
-        if layout == "auto":
-            layout = "er" if support.block_size == 1 else "bb"
-        if layout == "bb":
+        self._check_int32_bucket(grad_data, key)
+        if self._call_layout(support) == "bb":
             return self._allreduce_sparse_block(
                 grad_data, support, comm_group, gradient_scaling_factor,
                 reduce_op, key)
+        if self.emission == "writeback":
+            return self._allreduce_sparse_writeback(
+                grad_data, support, comm_group, gradient_scaling_factor,
+                reduce_op, key)
+        return self._launch_compact(
+            grad_data, support, comm_group, gradient_scaling_factor,
+            reduce_op, key, events=False).join()
+
+    def _allreduce_sparse_writeback(self, grad_data, support, comm_group,
+                                    gradient_scaling_factor, reduce_op,
+                                    key):
+        """Element-path writeback emission: returns None, also at k == 0."""
         indices = support.idx
         k = indices.numel()
         if k == 0:
-            if self.emission == "writeback":
-                return None
-            return torch.empty(0, dtype=grad_data.dtype,
-                               device=grad_data.device)
-
+            return None
         gather_buf = self._gather_buf(key, k, grad_data.dtype, grad_data.device)
         group = self._group_for(comm_group)
-        factor = (float(gradient_scaling_factor)
-                  if (reduce_op == torch.distributed.ReduceOp.SUM
-                      and gradient_scaling_factor != 1.0) else 1.0)
-
-        if self.emission == "writeback":
-            prev = None  # (work, idx, sel)
-            for lo, hi in self._bounds(support, k):
-                if hi <= lo:
-                    continue
-                idx = indices[lo:hi]
-                sel = gather_buf[lo:hi]
-                torch.index_select(grad_data, 0, idx, out=sel)
-                if factor != 1.0:
-                    sel *= factor
-                if prev is not None:
-                    prev[0].wait()
-                    scatter_selected(grad_data, prev[1], prev[2])
-                prev = (torch.distributed.all_reduce(
-                    sel, op=reduce_op, group=group, async_op=True), idx, sel)
-            if prev is not None:
-                prev[0].wait()
-                scatter_selected(grad_data, prev[1], prev[2])
-            return None
-
-        # One allreduce in flight at a time: slice i+1's pack (compute
-        # stream) overlaps slice i's NCCL transfer. The pack of slice i+1
-        # (grad reads/clears at idx[i+1:], buf writes at [lo:hi]) touches
-        # disjoint memory from the in-flight allreduce on buf[:lo].
-        prev = None  # (work,)
+        factor = self._factor(gradient_scaling_factor, reduce_op)
+        prev = None  # (work, idx, sel)
         for lo, hi in self._bounds(support, k):
             if hi <= lo:
                 continue
             idx = indices[lo:hi]
             sel = gather_buf[lo:hi]
-            pack_selected(grad_data, idx, sel, factor)
+            torch.index_select(grad_data, 0, idx, out=sel)
+            if factor != 1.0:
+                sel *= factor
             if prev is not None:
                 prev[0].wait()
+                scatter_selected(grad_data, prev[1], prev[2])
             prev = (torch.distributed.all_reduce(
-                sel, op=reduce_op, group=group, async_op=True),)
+                sel, op=reduce_op, group=group, async_op=True), idx, sel)
         if prev is not None:
             prev[0].wait()
-        return gather_buf[:k]
+            scatter_selected(grad_data, prev[1], prev[2])
+        return None
+
+    def launch_compact(self, grad_data: torch.Tensor, support, comm_group,
+                       gradient_scaling_factor: float, reduce_op,
+                       key: int) -> CompactLaunch:
+        """Launch the compact element-path sync and return its unjoined
+        ``CompactLaunch``.
+
+        ``support`` is a ``sga.support.BucketSupport``; ``key`` identifies
+        the owning bucket state for the persistent gather buffer. Each
+        slice's pack kernel gathers ``grad_data[idx]`` into that buffer
+        (scaled by ``gradient_scaling_factor`` when the reduce op is SUM —
+        payload-only math, never the whole buffer) AND zeroes those
+        positions of ``grad_data`` in the same pass; the allreduce runs on
+        the buffer and the result stays there. ``values`` is ``buf[:k]`` —
+        valid until this bucket's next pack; an empty launch (no events,
+        no device work) when nothing was selected (k == 0).
+
+        The schedule is resolved per call for ``comm_group`` from the
+        backend's current state (``resolved_schedule`` reports it for a
+        prepared group). Raises ValueError unless emission is compact and
+        the call rides the element path.
+        """
+        self._check_int32_bucket(grad_data, key)
+        if self.emission != "compact":
+            raise ValueError(
+                "launch_compact needs compact emission (got "
+                f"{self.emission!r})")
+        if self._call_layout(support) == "bb":
+            raise ValueError(
+                "launch_compact rides the element path (layout er/eb); "
+                "layout bb runs the block path")
+        return self._launch_compact(
+            grad_data, support, comm_group, gradient_scaling_factor,
+            reduce_op, key, events=True)
+
+    def _launch_compact(self, grad_data, support, comm_group,
+                        gradient_scaling_factor, reduce_op, key,
+                        events: bool) -> CompactLaunch:
+        """The compact element-path launch behind both entry points.
+
+        ``events`` decides whether a serial launch records the handle's
+        events; a concurrent launch always records them — its join waits
+        on them.
+        """
+        indices = support.idx
+        k = indices.numel()
+        if k == 0:
+            return CompactLaunch(
+                torch.empty(0, dtype=grad_data.dtype, device=grad_data.device),
+                (), (), None, support)
+        gather_buf = self._gather_buf(key, k, grad_data.dtype, grad_data.device)
+        factor = self._factor(gradient_scaling_factor, reduce_op)
+        pair_ready = comm_group in self._twins and comm_group in self._twin_alt
+        if grad_data.is_cuda and self._resolve(pair_ready) == "concurrent":
+            return self._launch_concurrent(
+                grad_data, indices, gather_buf, k, factor, reduce_op,
+                comm_group, support)
+        bounds = tuple(self._bounds(support, k))
+        return self._launch_serial(
+            grad_data, indices, gather_buf, bounds, k, factor, reduce_op,
+            self._group_for(comm_group), support, events)
+
+    def _launch_serial(self, grad_data, indices, gather_buf, bounds, k,
+                       factor, reduce_op, group, support,
+                       events: bool) -> CompactLaunch:
+        """One allreduce in flight at a time: slice i+1's pack (compute
+        stream) overlaps slice i's NCCL transfer. The pack of slice i+1
+        (grad reads/clears at idx[i+1:], buf writes at [lo:hi]) touches
+        disjoint memory from the in-flight allreduce on buf[:lo]."""
+        stream = (torch.cuda.current_stream()
+                  if events and grad_data.is_cuda else None)
+        ar_done = [None] * len(bounds)
+        prev = None  # (work, slice)
+        for p, (lo, hi) in enumerate(bounds):
+            if hi <= lo:
+                continue
+            sel = gather_buf[lo:hi]
+            pack_selected(grad_data, indices[lo:hi], sel, factor)
+            if prev is not None:
+                prev[0].wait()
+                ar_done[prev[1]] = _record(stream)
+            prev = (torch.distributed.all_reduce(
+                sel, op=reduce_op, group=group, async_op=True), p)
+        if prev is not None:
+            prev[0].wait()
+            ar_done[prev[1]] = _record(stream)
+        return CompactLaunch(gather_buf[:k], bounds, tuple(ar_done),
+                             _record(stream), support)
+
+    def _launch_concurrent(self, grad_data, indices, gather_buf, k,
+                           factor, reduce_op, comm_group,
+                           support) -> CompactLaunch:
+        """The ``concurrent`` schedule (module docstring): both slices'
+        allreduces are enqueued before the calling stream joins them in
+        ``join()``."""
+        bounds = ((0, k // 2), (k // 2, k))
+        (lo0, hi0), (lo1, hi1) = bounds
+        cur = torch.cuda.current_stream()
+        side = self._side
+        twins = (self._twins[comm_group], self._twin_alt[comm_group])
+        packs = [None, None]
+        ar_done = [None, None]
+        if hi0 > lo0:
+            pack_selected(grad_data, indices[lo0:hi0], gather_buf[lo0:hi0],
+                          factor)
+            packs[0] = _record(cur)
+        if hi1 > lo1:
+            side.wait_stream(cur)
+            with torch.cuda.stream(side):
+                pack_selected(grad_data, indices[lo1:hi1],
+                              gather_buf[lo1:hi1], factor)
+                packs[1] = _record(side)
+        for p in range(_CONCURRENT_SLICES):
+            if packs[p] is None:
+                continue
+            stream = self._ar_streams[p]
+            stream.wait_event(packs[p])
+            with torch.cuda.stream(stream):
+                # wait() inside the stream context orders the stream behind
+                # the collective; the host never blocks on it.
+                work = torch.distributed.all_reduce(
+                    gather_buf[bounds[p][0]:bounds[p][1]], op=reduce_op,
+                    group=twins[p], async_op=True)
+                work.wait()
+                ar_done[p] = _record(stream)
+        return CompactLaunch(gather_buf[:k], bounds, tuple(ar_done),
+                             _record(side), support)
