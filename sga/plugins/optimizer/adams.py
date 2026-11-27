@@ -84,6 +84,14 @@ _BLOCK_SIZE = 1024
 if _HAS_TRITON:
 
     @triton.jit
+    def _mul_rn(a, b):
+        """Round an fp32 product without contraction or subnormal flushing."""
+        return tl.inline_asm_elementwise(
+            "mul.rn.f32 $0, $1, $2;", constraints="=f,f,f",
+            args=[a, b], dtype=tl.float32, is_pure=True, pack=1,
+        )
+
+    @triton.jit
     def _adams_grad_correct_kernel(
         param_ptr, grad_ptr, m_ptr, v_ptr, mask_ptr,
         lr, beta1, beta2, eps, weight_decay,
@@ -148,8 +156,12 @@ if _HAS_TRITON:
 
         # v FIRST (from the pre-commit m_old), then m — the order is the
         # spec: v = beta2 * m_old^2 + (1 - beta2) * g^2.
-        v_new = beta2 * (m_old * m_old) + (1.0 - beta2) * grad * grad
-        m_new = beta1 * m_old + (1.0 - beta1) * grad
+        # Explicit RN products pin the same FMA grouping across search paths.
+        v_new = tl.fma(
+            _mul_rn(1.0 - beta2, grad), grad,
+            _mul_rn(beta2, _mul_rn(m_old, m_old)),
+        )
+        m_new = tl.fma(1.0 - beta1, grad, _mul_rn(beta1, m_old))
         # No bias correction: AdamS applies the raw moments.
         update = weight_decay * param + m_new / (tl.sqrt(v_new) + eps)
 
@@ -222,8 +234,8 @@ if _HAS_TRITON:
         zeroed the communicated positions at grad_sync time); FOLD keeps
         the full sequential grad read. The m/v/param tail is the AdamS
         recursion above — v rebuilt from the pre-commit m, no bias
-        correction; ulp-class contract vs the masked kernel unchanged
-        (per-compilation FMA contraction, same binary reruns stable).
+        correction. Explicit RN products and FMA keep the moment grouping
+        identical to the masked and table kernels.
         """
         pid = tl.program_id(0)
         offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
@@ -279,8 +291,12 @@ if _HAS_TRITON:
         param = tl.load(param_ptr + offs, mask=valid, other=0.0)
         m_old = tl.load(m_ptr + offs, mask=valid, other=0.0)
 
-        v_new = beta2 * (m_old * m_old) + (1.0 - beta2) * grad * grad
-        m_new = beta1 * m_old + (1.0 - beta1) * grad
+        # Explicit RN products pin the same FMA grouping across search paths.
+        v_new = tl.fma(
+            _mul_rn(1.0 - beta2, grad), grad,
+            _mul_rn(beta2, _mul_rn(m_old, m_old)),
+        )
+        m_new = tl.fma(1.0 - beta1, grad, _mul_rn(beta1, m_old))
         update = weight_decay * param + m_new / (tl.sqrt(v_new) + eps)
 
         tl.store(m_ptr + offs, m_new, mask=valid)
@@ -376,8 +392,12 @@ if _HAS_TRITON:
         param = tl.load(param_ptr + offs, mask=valid, other=0.0)
         m_old = tl.load(m_ptr + offs, mask=valid, other=0.0)
 
-        v_new = beta2 * (m_old * m_old) + (1.0 - beta2) * grad * grad
-        m_new = beta1 * m_old + (1.0 - beta1) * grad
+        # Explicit RN products pin the same FMA grouping across search paths.
+        v_new = tl.fma(
+            _mul_rn(1.0 - beta2, grad), grad,
+            _mul_rn(beta2, _mul_rn(m_old, m_old)),
+        )
+        m_new = tl.fma(1.0 - beta1, grad, _mul_rn(beta1, m_old))
         update = weight_decay * param + m_new / (tl.sqrt(v_new) + eps)
 
         tl.store(m_ptr + offs, m_new, mask=valid)
@@ -538,10 +558,10 @@ def adams_grad_correct_compact(
     kernel; None keeps the plain full-depth bisection form. Both forms
     share this wrapper's contract; ignored on the torch fallback path.
 
-    ulp-class contract: values-level math is single-rounding (bitwise
-    the masked path's), the m/v/param tail differs from the masked
-    kernel by per-compilation FMA contraction only; the same binary
-    reruns bitwise-stable.
+    Values-level math is single-rounding (bitwise the masked path's).
+    The moment tail pins RN products and FMA grouping across all search
+    paths; subsequent parameter arithmetic retains its ulp-class contract.
+    The same binary reruns bitwise-stable.
     """
     if not idx.is_contiguous() or not values.is_contiguous():
         raise ValueError(
