@@ -278,7 +278,7 @@ def test_inv3_arguments_file_is_pure_declarations():
                     "_add_sga_cycle_args", "_add_sga_checks_args",
                     "_add_sga_trace_args", "_add_sga_score_args",
                     "_add_sga_selection_args", "_add_sga_optimizer_args",
-                    "_add_sga_backend_args",
+                    "_add_sga_backend_args", "_add_sga_eval_args",
                 ), f"{node.name}: unexpected call {stmt.func.id}()"
     print("ok: arguments.py is pure declarations (AST-pinned)")
 
@@ -291,7 +291,9 @@ def test_inv4_every_knob_documented_and_typed():
             "sga_score", "sga_selection_method", "sga_selection_ratio_percent",
             "sga_backend", "sga_trace_dir", "sga_backend_timer",
             "sga_trace_branch_points", "sga_cycle_start_iter_percent",
-            "sga_cycle_full_sync_interval", "sga_always_sync_layers"), dest
+            "sga_cycle_full_sync_interval", "sga_always_sync_layers",
+            "sga_eval_trace_state", "sga_eval_output", "sga_eval_arm",
+            "sga_eval_checkpoint_iteration"), dest
         assert _kind(action) in ("bool", "int", "int_or_null",
                                  "float", "str"), dest
     print("ok: every knob has help, explicit default and known kind")
@@ -346,6 +348,11 @@ def test_inv4_historical_surface_pinned():
         "sga_backend_index_slices": (2, "int", ()),
         "sga_backend_mask_slices": (2, "int", ()),
         "sga_backend_timer": (None, "str", ()),
+        "sga_eval_trace_state": (None, "str", ()),
+        "sga_eval_output": (None, "str", ()),
+        "sga_eval_assert_template_match": (False, "bool", ()),
+        "sga_eval_arm": (None, "str", ()),
+        "sga_eval_checkpoint_iteration": (None, "int", ()),
     }
     actions = sga_actions()
     assert set(pin) == set(actions), set(pin) ^ set(actions)
@@ -670,7 +677,7 @@ def test_always_sync_layers_parser_edge_table():
 # ---------------------------------------------------------------- INV-6
 _CONSUMER_FILES = {
     "engine": ("sga/engine.py", "sga/runtime.py", "sga/trace.py"),
-    "route": ("sga/train_gpt.py",),
+    "route": ("sga/train_gpt.py", "sga/trace_eval.py"),
     "selection": ("sga/plugins/selection/topk.py",),
     "optimizer": ("sga/plugins/optimizer/adamw.py",),
     "backend": ("sga/backends/torch_pipelined_index.py",

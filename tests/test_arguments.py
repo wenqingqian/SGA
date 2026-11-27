@@ -113,9 +113,9 @@ def _raw_json(attrs_owner):
 
 def test_flag_table_declared_in_arguments_py():
     """The vocabulary IS the add_argument set: every dest hyphenates to its
-    flag and the historical surface is pinned (44 dests)."""
+    flag and the historical surface is pinned (49 dests)."""
     actions = sga_actions()
-    assert len(actions) == 44, sorted(actions)
+    assert len(actions) == 49, sorted(actions)
     for dest, action in actions.items():
         assert action.option_strings == ["--" + dest.replace("_", "-")], dest
     assert set(sga_defaults()) == {
@@ -146,8 +146,11 @@ def test_flag_table_declared_in_arguments_py():
         "sga_backend_high_priority_group",
         "sga_backend_index_slices", "sga_backend_mask_slices",
         "sga_backend_timer",
+        "sga_eval_trace_state", "sga_eval_output",
+        "sga_eval_assert_template_match", "sga_eval_arm",
+        "sga_eval_checkpoint_iteration",
     }
-    print("ok: 44 flat flags declared, hyphenation 1:1")
+    print("ok: 49 flat flags declared, hyphenation 1:1")
 
 
 def test_dual_form_equivalence():

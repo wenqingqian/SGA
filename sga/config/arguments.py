@@ -85,7 +85,49 @@ def add_sga_args(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
     _add_sga_selection_args(parser)
     _add_sga_optimizer_args(parser)
     _add_sga_backend_args(parser)
+    _add_sga_eval_args(parser)
     return parser
+
+
+def _add_sga_eval_args(parser: argparse.ArgumentParser):
+    group = parser.add_argument_group(
+        "SGA trace evaluation", "fixed stock-Megatron validation of a trace endpoint")
+    group.add_argument(
+        "--sga-eval-trace-state", type=str, default=None,
+        help="step_NNNNNN_state.pt whose complete fp32 payload.w is copy-cast "
+             "to bf16 over the model after the --load checkpoint load; "
+             "meta.step must equal NNNNNN and payload.w must hold one fp32 "
+             "tensor of the model shape for every canonical parameter name. "
+             "Selects the eval-only path; must be set together with "
+             "--sga-eval-output (unset keeps stock training).")
+    group.add_argument(
+        "--sga-eval-output", type=str, default=None,
+        help="existing or new output directory for the atomically published "
+             "result.json, val_iterations.tsv and DONE (FAILED plus "
+             "error.json on failure). The eval-only path requires --load, "
+             "--skip-train, --no-load-optim, --bf16, TP=PP=CP=1 with a DP "
+             "size dividing 8, --ckpt-format torch_dist, --split 99,1,0, "
+             "eval global/micro batch sizes 8/1 and --eval-iters one of "
+             "10/25/50/100; the checkpoint must be bf16 and match the "
+             "runtime model and data template. Checkpoint saving is "
+             "disabled.")
+    group.add_argument(
+        "--sga-eval-assert-template-match", type=sga_bool, default=False,
+        help="before the copy, additionally require every bf16 parameter "
+             "loaded from --load to equal its trace value cast to bf16. "
+             "Default false; passes only when --load holds the same "
+             "endpoint.")
+    group.add_argument(
+        "--sga-eval-arm", type=str, default=None,
+        help="arm identity recorded in the result (for example dense). "
+             "Default None infers it from the trace path: the directory "
+             "holding the trace/ directory, else the file stem.")
+    group.add_argument(
+        "--sga-eval-checkpoint-iteration", type=int, default=None,
+        help="iteration the loaded checkpoint state must carry (>= 0). "
+             "Default None requires trace step - 1. The checkpoint's stored "
+             "iteration and the iteration reported by the checkpoint load "
+             "must both match.")
 
 
 def _add_sga_core_args(parser: argparse.ArgumentParser):

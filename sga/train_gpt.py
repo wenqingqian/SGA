@@ -224,29 +224,49 @@ if __name__ == "__main__":
         extra_args_provider=_extra_args_provider,
         args_defaults={"tokenizer_type": "GPT2BPETokenizer"},
     )
-    # sga_backend_timer (breakdown instrument): knob-gated, NOT
-    # sga_enabled-gated — the dense arm runs with SGA off and still
-    # needs its fullsync records.
-    if args.sga_backend_timer:
-        from sga import backend_timer
+    trace_eval = None
+    try:
+        if (args.sga_eval_trace_state is not None
+                or args.sga_eval_output is not None):
+            from sga.trace_eval import TraceEvalSession
 
-        backend_timer.configure(args.sga_backend_timer,
-                                int(os.environ.get("RANK", "0")))
-        backend_timer.install_fullsync_wrap()
-    # The resume guard runs on the RAW parsed flags (no validation here:
-    # build_engine validates at the waist's first attach, megatron-style —
-    # disabled means zero checks). The sga_* attributes cannot be silently
-    # overwritten afterwards: megatron's --use-checkpoint-args path
-    # (load_args_from_checkpoint) only sets an explicit architecture
-    # allowlist, never sga_* keys.
-    _sga_resume_guard(args)
-    full_config = pretrain_cfg_container_from_args(args)
-    pretrain(
-        full_config,
-        pretrain_gpt.train_valid_test_datasets_provider,
-        partial(model_provider, gpt_builder),
-        ModelType.encoder_or_decoder,
-        pretrain_gpt.forward_step,
-        store=store,
-        get_embedding_ranks=pretrain_gpt.get_embedding_ranks,
-    )
+            trace_eval = TraceEvalSession(args)
+            trace_eval.prepare()
+        # sga_backend_timer (breakdown instrument): knob-gated, NOT
+        # sga_enabled-gated — the dense arm runs with SGA off and still
+        # needs its fullsync records.
+        if args.sga_backend_timer:
+            from sga import backend_timer
+
+            backend_timer.configure(args.sga_backend_timer,
+                                    int(os.environ.get("RANK", "0")))
+            backend_timer.install_fullsync_wrap()
+        # The resume guard runs on the RAW parsed flags (no validation here:
+        # build_engine validates at the waist's first attach, megatron-style —
+        # disabled means zero checks). The sga_* attributes cannot be silently
+        # overwritten afterwards: megatron's --use-checkpoint-args path
+        # (load_args_from_checkpoint) only sets an explicit architecture
+        # allowlist, never sga_* keys.
+        _sga_resume_guard(args)
+        full_config = pretrain_cfg_container_from_args(args)
+        if trace_eval is not None:
+            trace_eval.install()
+        try:
+            pretrain(
+                full_config,
+                pretrain_gpt.train_valid_test_datasets_provider,
+                partial(model_provider, gpt_builder),
+                ModelType.encoder_or_decoder,
+                pretrain_gpt.forward_step,
+                store=store,
+                get_embedding_ranks=pretrain_gpt.get_embedding_ranks,
+            )
+        finally:
+            if trace_eval is not None:
+                trace_eval.restore()
+        if trace_eval is not None:
+            trace_eval.succeed()
+    except BaseException as exc:
+        if trace_eval is not None:
+            trace_eval.fail(exc)
+        raise
