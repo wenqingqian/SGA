@@ -28,6 +28,8 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from float32_error import operand_scale_error
+
 from sga.kernels import (
     compact_norm_sq_contribution,
     gather_selected_blocks,
@@ -64,27 +66,13 @@ torch.manual_seed(0)
 _COMPACT_TAIL_ULP = 4
 
 
-def _ulp_distance(got: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
-    """Ordered-int ULP distance between two finite fp32 tensors: the
-    IEEE-754 bit patterns remapped to a monotonic integer rank (sign bit
-    folded into the magnitude order), so the difference is the exact ulp
-    distance."""
-    ia = got.contiguous().view(torch.int32).to(torch.int64)
-    ib = ref.contiguous().view(torch.int32).to(torch.int64)
-    ka = torch.where(ia < 0, -(ia & 0x7FFFFFFF), ia)
-    kb = torch.where(ib < 0, -(ib & 0x7FFFFFFF), ib)
-    return (ka - kb).abs()
-
-
 def _assert_tail_ulp_class(got, ref, op_scale, ctx):
     """Pin a kernel tail to ``_COMPACT_TAIL_ULP`` ulps at the operand scale.
 
     ``op_scale`` is the per-element magnitude of the largest operand the
-    tail consumes (re-derived from the pre-commit state; the right SCALE is
-    required, not the exact operands). The ulp distance is computed on the
-    results (ordered-int) and rescaled by the binade gap to the operand
-    scale before the bound applies. Non-finite values must additionally
-    match bit-exactly — same specials on both sides (int32 view).
+    tail consumes (re-derived from the pre-commit state). Absolute fp64
+    differences are divided by the fp32 spacing at that scale. Non-finite
+    values must match bit-exactly — same specials on both sides (int32 view).
     """
     op_scale = op_scale.to(got.device)
     fin = torch.isfinite(got) & torch.isfinite(ref)
@@ -94,16 +82,10 @@ def _assert_tail_ulp_class(got, ref, op_scale, ctx):
     )
     if not fin.any():
         return
-    x, y = got[fin], ref[fin]
-    d = _ulp_distance(x, y).double()
-    tiny = torch.finfo(torch.float32).tiny
-    mag = torch.maximum(x.abs(), y.abs()).clamp_min(tiny)
-    bin_gap = (op_scale[fin].clamp_min(tiny).log2().floor()
-               - mag.log2().floor()).clamp_min(0)
-    worst = float((d * torch.pow(2.0, -bin_gap.double())).max())
+    worst = float(operand_scale_error(got[fin], ref[fin], op_scale[fin]).max())
     assert worst <= _COMPACT_TAIL_ULP, (
         f"compact tail beyond the measured contraction class ({ctx}): "
-        f"{worst:.1f} operand-scale ulps — lookup bug, not contraction"
+        f"{worst:.9g} operand-scale ulps"
     )
 
 

@@ -33,6 +33,8 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from float32_error import operand_scale_error
+
 from sga.kernels import pack_selected, scatter_selected
 from sga.plugins.optimizer.adams import (
     SgaAdamS,
@@ -46,22 +48,9 @@ from sga.plugins.scores import get_score_spec, score_names
 
 torch.manual_seed(0)
 
-# Measured contraction class of the compact merge-join tail vs the masked
-# kernel tail (the AdamW suite's yardstick, carried over: the search
-# machinery is identical and the tail is one op shorter — no correction
-# divisions — so the class cannot widen). The bound is pinned just above
-# the measurement so re-seeds do not flap.
+# Empirical compact-vs-masked tail limit, in operand-scale fp32 spacings.
+# This is a regression criterion, not a proved arithmetic error bound.
 _COMPACT_TAIL_ULP = 4
-
-
-def _ulp_distance(got: torch.Tensor, ref: torch.Tensor) -> torch.Tensor:
-    """Ordered-int ULP distance between two finite fp32 tensors (the
-    AdamW suite's helper, verbatim)."""
-    ia = got.contiguous().view(torch.int32).to(torch.int64)
-    ib = ref.contiguous().view(torch.int32).to(torch.int64)
-    ka = torch.where(ia < 0, -(ia & 0x7FFFFFFF), ia)
-    kb = torch.where(ib < 0, -(ib & 0x7FFFFFFF), ib)
-    return (ka - kb).abs()
 
 
 def _assert_tail_ulp_class(got, ref, op_scale, ctx):
@@ -75,16 +64,10 @@ def _assert_tail_ulp_class(got, ref, op_scale, ctx):
     )
     if not fin.any():
         return
-    x, y = got[fin], ref[fin]
-    d = _ulp_distance(x, y).double()
-    tiny = torch.finfo(torch.float32).tiny
-    mag = torch.maximum(x.abs(), y.abs()).clamp_min(tiny)
-    bin_gap = (op_scale[fin].clamp_min(tiny).log2().floor()
-               - mag.log2().floor()).clamp_min(0)
-    worst = float((d * torch.pow(2.0, -bin_gap.double())).max())
+    worst = float(operand_scale_error(got[fin], ref[fin], op_scale[fin]).max())
     assert worst <= _COMPACT_TAIL_ULP, (
         f"compact tail beyond the measured contraction class ({ctx}): "
-        f"{worst:.1f} operand-scale ulps — lookup bug, not contraction"
+        f"{worst:.9g} operand-scale ulps"
     )
 
 
