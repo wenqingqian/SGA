@@ -16,8 +16,9 @@ consumes the registry directly and defines no score set of its own:
     update       = |wd*w + U(g)|             (online full-sync selection score,
                                               upcoming-commit bias corrections)
     coi          = |U(g) - U(0)|             (counterfactual optimizer impact)
-(production scans use fp32 arithmetic and storage; self-check may use fp64.
-The materialized score may be signed — ranking stores magnitudes.)
+(production scans use fp32 arithmetic and storage; self-check and endpoint
+export may use fp64. The materialized score may be signed — ranking stores
+magnitudes.)
 
 Replay modes:
 - ``zerofill``: frozen support, zero-filled q each step (original offline
@@ -106,17 +107,19 @@ def resolve_replay_dtype(value):
             f"got {value!r}") from None
 
 
-def require_scan_dtypes(replay_dtype, norm_dtype):
-    """Production scans are fp32-only; fp64 remains a self-check oracle."""
+def require_scan_dtypes(replay_dtype, norm_dtype, *, allow_fp64_export=False):
+    """Production scans use fp32 unless an endpoint export explicitly opts in."""
     resolve_replay_dtype(replay_dtype)
     if norm_dtype not in REPLAY_DTYPES:
         raise ValueError(
             f"--norm-dtype must be one of {sorted(REPLAY_DTYPES)}, "
             f"got {norm_dtype!r}")
-    if replay_dtype != "fp32" or norm_dtype != "fp32":
+    fp64_allowed = allow_fp64_export and replay_dtype == "fp64"
+    if (replay_dtype != "fp32" and not fp64_allowed) or norm_dtype != "fp32":
         raise ValueError(
             "offline scans require --replay-dtype fp32 and "
-            "--norm-dtype fp32; fp64 is reserved for --self-check")
+            "--norm-dtype fp32; fp64 is reserved for --self-check or "
+            "explicit endpoint export")
 
 # Replay optimizer vocabulary (the per-config state-machine axis of the
 # cycle engine; "adamw" is the historical semantics, the default everywhere).
@@ -1236,7 +1239,9 @@ def process_branch(t0, ctx, args):
         ctx["trace_dir"], ctx["names"], ctx["offsets"], ctx["N"],
         ctx["state_files"], ctx["g_files"],
     )
-    require_scan_dtypes(args.replay_dtype, args.norm_dtype)
+    require_scan_dtypes(
+        args.replay_dtype, args.norm_dtype,
+        allow_fp64_export=getattr(args, "export_endpoints", None) is not None)
     replay_dtype = resolve_replay_dtype(args.replay_dtype)
     state_file = state_files[t0]
     meta, params, w_parts, m_parts, v_parts, g_parts = build_branch_state(
@@ -1628,7 +1633,7 @@ def main(argv=None):
                     help="per-chunk working-set budget for large params, MB")
     ap.add_argument("--replay-dtype", default="fp32", choices=["fp32", "fp64"],
                     help="dtype for replay arithmetic: fp32 for scans; fp64 "
-                         "is reserved for --self-check")
+                         "only for --self-check or an endpoint export")
     ap.add_argument("--norm-dtype", default="fp32", choices=["fp32", "fp64"],
                     help="accumulation dtype of the per-step clip-norm pass: "
                          "production scans require fp32; fp64 is reserved for "
@@ -1644,6 +1649,27 @@ def main(argv=None):
                          "t0 + window + horizons + dtype + semantic "
                          "version); repeated runs reuse the whole dense "
                          "pass instead of re-reading the window")
+    ap.add_argument("--export-endpoints", default=None, metavar="DIR",
+                    help="opt-in export of each candidate's complete sparse "
+                         "weights after the last window commit. Requires "
+                         "--replay-mode cycle. The request is checked "
+                         "against the JSON specification at "
+                         "$SGA_REPLAY_EXPORT_SPEC (schema "
+                         "sga-replay-export-spec-v1) before the dense cache "
+                         "is populated: the run must match it on branch "
+                         "point, window, selection semantics, dtypes, cycle "
+                         "lengths and parameter layout; scores must come "
+                         "from abs_m/abs_g/update/coi, ratios from "
+                         "20/30/40 percent, and the optimizer/fold/dual-lr "
+                         "axes must stay at their defaults; DIR must lie "
+                         "inside the spec's allowed_output_root. Per "
+                         "candidate it writes "
+                         "DIR/<score>_r<ratio>_T<cycle>/trace/"
+                         "step_NNNNNN_state.pt (NNNNNN = branch + window; "
+                         "fp32 full-shape payload.w), result.json and DONE, "
+                         "atomically, and refuses an existing candidate "
+                         "directory. $SGA_REPLAY_EXPORT_DIR is the "
+                         "equivalent environment switch; CLI wins")
     ap.add_argument("--replay-mode", default="zerofill",
                     choices=["zerofill", "cycle"],
                     help="zerofill (default): frozen mask, zero-filled q each "
@@ -1796,6 +1822,15 @@ def main(argv=None):
     ap.add_argument("--seed", type=int, default=1234, help="RNG seed")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args(argv)
+    export_dir = args.export_endpoints
+    if export_dir is None:
+        export_dir = os.environ.get("SGA_REPLAY_EXPORT_DIR")
+    args.export_endpoints = (
+        os.path.abspath(export_dir) if export_dir else None)
+    if args.export_endpoints is not None and args.replay_mode != "cycle":
+        raise ValueError(
+            "--export-endpoints requires --replay-mode cycle (the complete "
+            "sparse ws lives in the fused cycle engine)")
 
     # Option-value gate before any work: every invalid value is rejected with
     # its option named, instead of surfacing as an incidental deep exception
@@ -1955,7 +1990,9 @@ def main(argv=None):
             "(the self-check must actually replay the window)")
     resolve_replay_dtype(args.replay_dtype)
     if args.self_check is None:
-        require_scan_dtypes(args.replay_dtype, args.norm_dtype)
+        require_scan_dtypes(
+        args.replay_dtype, args.norm_dtype,
+        allow_fp64_export=getattr(args, "export_endpoints", None) is not None)
 
     trace_dir = os.path.abspath(args.trace_dir)
     catalog, names, offsets, N, state_files, g_files = discover_trace(trace_dir)
@@ -2054,6 +2091,8 @@ def main(argv=None):
     if args.fused_state_budget_mb > 0:
         report["config"]["fused_state_budget_mb"] = \
             args.fused_state_budget_mb
+    if args.export_endpoints is not None:
+        report["config"]["export_endpoints"] = args.export_endpoints
     # same conditional-echo contract for the per-config axes: default
     # singletons (adamw / off / 1) add no axis keys, so explicit legacy-topk
     # runs retain the pre-axis report shape.

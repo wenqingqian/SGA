@@ -1127,6 +1127,7 @@ def _worker(rank, world, cfg, port, frag_path):
     R.require_scan_dtypes(
         cfg.get("replay_dtype"),
         "fp32" if cfg.get("norm_fp32") is True else "fp64",
+        allow_fp64_export=cfg.get("export") is not None,
     )
     torch.manual_seed(cfg["seed"])
     dev = "cpu" if cfg["device"] == "cpu" else f"cuda:{rank}"
@@ -1914,6 +1915,13 @@ def _worker(rank, world, cfg, port, frag_path):
                     num_at[c][hz] = math.sqrt(num2[ci])
 
         _t0c = time.perf_counter() if prof else 0.0
+        if cfg.get("export") is not None:
+            from sga import replay_export as RE
+            RE.export_group_endpoints(
+                group, states, sp=sp, names=names, catalog=catalog,
+                bounds=shard_bounds(N, world), comms=comms, cfg=cfg,
+                window_len=W, num_at=num_at, den_at=den_at,
+                branch_meta=meta)
         del states
         if dev != "cpu":
             torch.cuda.empty_cache()
@@ -2190,7 +2198,9 @@ def _common_gates(args):
     if args.self_check is not None:
         raise ValueError("--replay-mode cycle cannot be combined with "
                          "--self-check")
-    R.require_scan_dtypes(args.replay_dtype, args.norm_dtype)
+    R.require_scan_dtypes(
+        args.replay_dtype, args.norm_dtype,
+        allow_fp64_export=getattr(args, "export_endpoints", None) is not None)
     if not args.dense_cache:
         raise ValueError(
             "--replay-mode cycle requires --dense-cache (the dense arm is "
@@ -2290,7 +2300,7 @@ def _fused_cfg(args, ctx, t0, score_names):
     if cycle_lens is None:
         cycle_lens = [args.cycle_len]
     optimizers, folds, dual_lrs = _resolve_axes(args)
-    return {
+    cfg = {
         "trace_dir": ctx["trace_dir"],
         "t0": t0,
         "window": args.window,
@@ -2321,6 +2331,17 @@ def _fused_cfg(args, ctx, t0, score_names):
         "seed": args.seed,
         "verbose": args.verbose,
     }
+    export_dir = getattr(args, "export_endpoints", None)
+    if export_dir is None:
+        export_dir = os.environ.get("SGA_REPLAY_EXPORT_DIR")
+    if export_dir:
+        from sga import replay_export as RE
+        window_steps, _W, eff_horizons = _window_and_horizons(
+            ctx["g_files"], t0, args.window, args.horizons)
+        cfg["export"] = RE.make_export_request(
+            export_dir, cfg=cfg, ctx=ctx, window_steps=window_steps,
+            eff_horizons=eff_horizons)
+    return cfg
 
 
 def _populate_dense_cache(args, ctx, cfg, t0):
@@ -2335,7 +2356,9 @@ def _populate_dense_cache(args, ctx, cfg, t0):
     single-optimizer run (the historical shape), a per-optimizer dict
     otherwise. Returns {optimizer: ident}."""
     import sga.replay as R
-    R.require_scan_dtypes(args.replay_dtype, args.norm_dtype)
+    R.require_scan_dtypes(
+        args.replay_dtype, args.norm_dtype,
+        allow_fp64_export=getattr(args, "export_endpoints", None) is not None)
     replay_dtype = R.resolve_replay_dtype(args.replay_dtype)
     window_steps, _W, eff_horizons = _window_and_horizons(
         ctx["g_files"], t0, args.window, args.horizons)
