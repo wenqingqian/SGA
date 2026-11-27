@@ -6,7 +6,9 @@ The adapter is enabled only by ``--sga-eval-trace-state`` and
 validation data loading, forward/backward scheduling, and loss reporting to
 Megatron, and exposes the token numerator/denominator, validation-batch
 content digests, and setup/iteration timings without changing the model
-update path (which remains disabled).
+update path (which remains disabled). The output path must not exist, even
+as an empty directory. After input validation, rank zero exclusively creates
+and owns that directory; failures before ownership are reported only to stderr.
 """
 
 import hashlib
@@ -319,6 +321,9 @@ class TraceEvalSession:
         self._require_sample_digest = False
         self._timing = {}
         self._completed = False
+        self._output_owned = False
+        self._output_identity = None
+        self._published = False
 
     @staticmethod
     def _infer_arm(path):
@@ -392,21 +397,83 @@ class TraceEvalSession:
                 args.data_parallel_size * _REQUIRED_EVAL_MICRO_BATCH) != 0:
             raise TraceEvalError(
                 "eval GBS8 must be divisible by DP size and eval MBS1")
-        os.makedirs(self.output_dir, exist_ok=True)
-        if int(os.environ.get("RANK", "0")) == 0:
-            for name in _SUCCESS_FILES + ("FAILED", "error.json"):
-                try:
-                    (Path(self.output_dir) / name).unlink()
-                except FileNotFoundError:
-                    pass
-            for stale in Path(self.output_dir).glob("error_rank*.json"):
-                stale.unlink()
+        if not os.path.isdir(args.load):
+            raise TraceEvalError(f"checkpoint directory does not exist: {args.load}")
+        self._validate_output_location()
         # The launcher creates a default save directory even for action=test.
         # Disable it explicitly; skip_train and the save wrappers are backstops.
         args.save = None
         args.exit_on_missing_checkpoint = True
         self._require_sample_digest = True
         self._timing["prepare_s"] = time.perf_counter() - prepare_started
+
+    def _validate_output_location(self):
+        if os.path.lexists(self.output_dir):
+            raise TraceEvalError(
+                f"eval output must be a new directory (even empty directories "
+                f"are refused): {self.output_dir}")
+        output = os.path.realpath(self.output_dir)
+        checkpoint = os.path.realpath(self.args.load)
+        if os.path.commonpath([checkpoint, output]) == checkpoint:
+            raise TraceEvalError(
+                f"eval output must be outside the checkpoint directory: {output}")
+
+    @staticmethod
+    def _rank():
+        return dist.get_rank() if dist.is_initialized() else int(
+            os.environ.get("RANK", "0"))
+
+    def _collective_call(self, phase, callback):
+        """Finish rank-local work on every rank before the next collective."""
+        error = None
+        result = None
+        try:
+            result = callback()
+        except BaseException as exc:
+            error = f"rank {self._rank()}: {type(exc).__name__}: {exc}"
+        errors = [error]
+        if dist.is_initialized():
+            errors = [None] * dist.get_world_size()
+            dist.all_gather_object(errors, error)
+        failures = [item for item in errors if item is not None]
+        if failures:
+            raise TraceEvalError(f"{phase} failed: " + "; ".join(failures))
+        return result
+
+    def _claim_output(self):
+        """Rank zero owns a newly created root; existing roots are never reused."""
+        def claim():
+            if self._rank() != 0:
+                return
+            self._validate_output_location()
+            # Parents may be shared; only the new leaf belongs to this run.
+            Path(self.output_dir).parent.mkdir(parents=True, exist_ok=True)
+            os.mkdir(self.output_dir)
+            self._output_owned = True
+            stat = os.stat(self.output_dir, follow_symlinks=False)
+            self._output_identity = (stat.st_dev, stat.st_ino)
+
+        self._collective_call("eval output claim", claim)
+
+    def _owns_output(self):
+        if not self._output_owned or self._rank() != 0:
+            return False
+        try:
+            stat = os.stat(self.output_dir, follow_symlinks=False)
+        except OSError:
+            return False
+        return (stat.st_dev, stat.st_ino) == self._output_identity
+
+    def _publish_success(self, result):
+        def publish():
+            if self._rank() != 0:
+                return
+            if not self._owns_output():
+                raise TraceEvalError("eval output ownership was lost")
+            write_success(self.output_dir, result, self.rows)
+
+        self._collective_call("eval output publication", publish)
+        self._published = True
 
     def install(self):
         install_started = time.perf_counter()
@@ -564,33 +631,36 @@ class TraceEvalSession:
         model, optimizer, scheduler = self._originals["setup"](
             *setup_args, **kwargs)
         self._timing["model_optimizer_setup_s"] = time.perf_counter() - started
-        args = self.args
-        if optimizer is not None or scheduler is not None:
-            raise TraceEvalError(
-                "skip_train setup returned an optimizer or parameter scheduler")
-        if len(model) != 1:
-            raise TraceEvalError(
-                f"trace evaluation requires one model chunk, got {len(model)}")
-        started = time.perf_counter()
-        self._audit_checkpoint()
-        self._timing["checkpoint_metadata_audit_s"] = time.perf_counter() - started
-        started = time.perf_counter()
-        trace_step, weights = load_trace_weights(self.trace_state)
-        self._timing["trace_weight_load_s"] = time.perf_counter() - started
-        self._trace_step = trace_step
-        self._verify_checkpoint_iteration(trace_step)
-        if args.consumed_valid_samples != self.checkpoint_consumed_valid_samples:
-            raise TraceEvalError(
-                "stock load did not restore consumed_valid_samples: "
-                f"{args.consumed_valid_samples} != "
-                f"{self.checkpoint_consumed_valid_samples}")
-        started = time.perf_counter()
-        self.injection_audit = inject_trace_weights(
-            model[0], weights,
-            assert_template_match=args.sga_eval_assert_template_match)
-        self._timing["weight_injection_s"] = time.perf_counter() - started
-        weights.clear()
-        del weights
+        def validate_inputs():
+            args = self.args
+            if optimizer is not None or scheduler is not None:
+                raise TraceEvalError(
+                    "skip_train setup returned an optimizer or parameter scheduler")
+            if len(model) != 1:
+                raise TraceEvalError(
+                    f"trace evaluation requires one model chunk, got {len(model)}")
+            started = time.perf_counter()
+            self._audit_checkpoint()
+            self._timing["checkpoint_metadata_audit_s"] = time.perf_counter() - started
+            started = time.perf_counter()
+            trace_step, weights = load_trace_weights(self.trace_state)
+            self._timing["trace_weight_load_s"] = time.perf_counter() - started
+            self._trace_step = trace_step
+            self._verify_checkpoint_iteration(trace_step)
+            if args.consumed_valid_samples != self.checkpoint_consumed_valid_samples:
+                raise TraceEvalError(
+                    "stock load did not restore consumed_valid_samples: "
+                    f"{args.consumed_valid_samples} != "
+                    f"{self.checkpoint_consumed_valid_samples}")
+            started = time.perf_counter()
+            self.injection_audit = inject_trace_weights(
+                model[0], weights,
+                assert_template_match=args.sga_eval_assert_template_match)
+            self._timing["weight_injection_s"] = time.perf_counter() - started
+            weights.clear()
+
+        self._collective_call("eval input validation", validate_inputs)
+        self._claim_output()
         return model, optimizer, scheduler
 
     def _verify_checkpoint_iteration(self, trace_step):
@@ -765,12 +835,15 @@ class TraceEvalSession:
         }
 
     def _peak_memory(self):
-        if torch.cuda.is_available():
-            allocated = int(torch.cuda.max_memory_allocated())
-            reserved = int(torch.cuda.max_memory_reserved())
-        else:
-            allocated = reserved = 0
-        local = {"allocated": allocated, "reserved": reserved}
+        def local_memory():
+            if torch.cuda.is_available():
+                allocated = int(torch.cuda.max_memory_allocated())
+                reserved = int(torch.cuda.max_memory_reserved())
+            else:
+                allocated = reserved = 0
+            return {"allocated": allocated, "reserved": reserved}
+
+        local = self._collective_call("peak memory sampling", local_memory)
         if dist.is_initialized():
             group = mpu.get_data_parallel_group(with_context_parallel=True)
             gathered = [None] * dist.get_world_size(group=group)
@@ -782,7 +855,7 @@ class TraceEvalSession:
             "reserved_bytes": max(item["reserved"] for item in gathered),
         }
 
-    def succeed(self):
+    def _success_result(self):
         if not self._completed or self.training_steps != 0:
             raise TraceEvalError(
                 f"no-training assertion failed: steps={self.training_steps}, "
@@ -801,9 +874,6 @@ class TraceEvalSession:
             * _REQUIRED_EVAL_GLOBAL_BATCH)
         if self.args.consumed_valid_samples != expected_consumed:
             raise TraceEvalError("final consumed_valid_samples assertion failed")
-        peak_memory = self._peak_memory()
-        if dist.is_initialized():
-            dist.barrier()
         iteration_timing = _timing_summary(row["wall_s"] for row in self.rows)
         timing = dict(self._timing)
         timing["validation_iteration"] = iteration_timing
@@ -840,7 +910,6 @@ class TraceEvalSession:
             "loss_count": loss_count,
             "loss_count_unit": "tokens",
             "validation_samples_sha256": sample_chain,
-            "peak_cuda_memory": peak_memory,
             "timing": timing,
             "argv": self.argv,
             "config": self._config(),
@@ -853,20 +922,27 @@ class TraceEvalSession:
                 stock_evaluate_calls=len(self.rows),
             ),
         }
-        if int(os.environ.get("RANK", "0")) == 0:
-            write_success(self.output_dir, result, self.rows)
+        return result
+
+    def succeed(self):
+        result = self._collective_call("eval result validation", self._success_result)
+        result["peak_cuda_memory"] = self._peak_memory()
+        self._publish_success(result)
 
     def fail(self, exc):
-        if not self.output_dir:
+        # Failure reporting is deliberately noncollective: another rank may
+        # already have exited. Only the creator may mutate the output root.
+        print(f"trace evaluation failed on rank {self._rank()}: {exc}",
+              file=sys.stderr, flush=True)
+        if self._published or not self._owns_output():
             return
         try:
-            os.makedirs(self.output_dir, exist_ok=True)
             for name in _SUCCESS_FILES:
                 try:
                     (Path(self.output_dir) / name).unlink()
                 except FileNotFoundError:
                     pass
-            rank = int(os.environ.get("RANK", "0"))
+            rank = self._rank()
             document = {
                 "schema": _SCHEMA + "-error",
                 "arm": self.arm,

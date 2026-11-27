@@ -1,16 +1,20 @@
 #!/usr/bin/env python3
 """CPU tests for the opt-in online-trace fixed-validation adapter."""
 
+import datetime
 import hashlib
 import json
 import os
 import sys
 import tempfile
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
+import torch.multiprocessing as mp
 from omegaconf import OmegaConf
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -219,14 +223,15 @@ def test_prepare_records_real_args_and_failure_is_explicit():
     with tempfile.TemporaryDirectory() as tmp:
         trace = Path(tmp) / "step_005001_state.pt"
         torch.save({"meta": {"step": 5001}, "payload": {"w": _weights()}}, trace)
-        output = Path(tmp) / "already-created-output"
-        output.mkdir()
+        output = Path(tmp) / "new-output"
         args = _args(tmp, trace, output)
         session = TraceEvalSession(args, argv=["train_gpt.py", "--skip-train"])
         session.prepare()
         assert args.skip_train is True and args.no_load_optim is True
         assert args.save is None and args.exit_on_missing_checkpoint is True
-        assert not (output / "DONE").exists()
+        assert not output.exists()
+        session._claim_output()
+        assert session._owns_output()
         args.skip_train = False
         with pytest.raises(TraceEvalError, match="args.skip_train"):
             session.prepare()
@@ -270,6 +275,7 @@ def test_success_result_has_required_schema(eval_iters):
             "model_key_shapes": {f"k{i}": [1] for i in range(99)},
         }
         args.consumed_valid_samples = 16 + eval_iters * 8
+        session._claim_output()
         session.succeed()
         result = json.loads((output / "result.json").read_text())
         required = {
@@ -526,6 +532,153 @@ def test_default_flags_do_not_patch_stock_path():
              stock_training.evaluate_and_print_results,
              stock_training.evaluate, stock_training.train)
     assert before == after
+
+
+@pytest.mark.parametrize("kind", ["empty", "result", "checkpoint", "symlink", "missing"])
+def test_unowned_output_is_never_modified(tmp_path, capsys, kind):
+    trace = tmp_path / "step_005001_state.pt"
+    torch.save({"meta": {"step": 5001}, "payload": {"w": _weights()}}, trace)
+    target = tmp_path / "existing"
+    target.mkdir()
+    if kind != "empty":
+        (target / "result.json").write_text("user result")
+        (target / "DONE").write_text("user done")
+    output = target
+    if kind == "symlink":
+        output = tmp_path / "alias"
+        output.symlink_to(target, target_is_directory=True)
+    args = _args(tmp_path, trace, output)
+    if kind == "checkpoint":
+        args.sga_eval_output = str(Path(args.load) / "new-child")
+        output = Path(args.sga_eval_output)
+    if kind == "missing":
+        args.sga_eval_trace_state = str(tmp_path / "absent.pt")
+    before = {p.name: p.read_bytes() for p in target.iterdir()}
+    session = TraceEvalSession(args)
+    with pytest.raises(TraceEvalError) as caught:
+        session.prepare()
+    session.fail(caught.value)
+    assert {p.name: p.read_bytes() for p in target.iterdir()} == before
+    assert not (target / "FAILED").exists()
+    if kind == "checkpoint":
+        assert not output.exists()
+    assert "trace evaluation failed" in capsys.readouterr().err
+
+
+def test_claim_loser_and_late_failure_preserve_winner(tmp_path):
+    trace = tmp_path / "step_005001_state.pt"
+    torch.save({"meta": {"step": 5001}, "payload": {"w": _weights()}}, trace)
+    output = tmp_path / "out"
+    winner = TraceEvalSession(_args(tmp_path, trace, output))
+    loser = TraceEvalSession(_args(tmp_path, trace, output))
+    winner.prepare()
+    loser.prepare()
+    winner._claim_output()
+    winner.rows = []
+    winner._publish_success({"winner": True})
+    before = {p.name: p.read_bytes() for p in output.iterdir()}
+    with pytest.raises(TraceEvalError, match="claim") as caught:
+        loser._claim_output()
+    loser.fail(caught.value)
+    winner.fail(RuntimeError("late failure"))
+    assert {p.name: p.read_bytes() for p in output.iterdir()} == before
+
+
+def test_invalid_model_inputs_do_not_claim_output(tmp_path, monkeypatch):
+    trace = tmp_path / "step_005001_state.pt"
+    torch.save({"meta": {"step": 5001}, "payload": {"w": {}}}, trace)
+    output = tmp_path / "out"
+    session = TraceEvalSession(_args(tmp_path, trace, output))
+    session.prepare()
+    session._originals = {"setup": lambda: ([_WrappedTiny()], None, None)}
+    monkeypatch.setattr(session, "_audit_checkpoint", lambda: None)
+    with pytest.raises(TraceEvalError, match="payload.w") as caught:
+        session._setup_model_and_optimizer()
+    session.fail(caught.value)
+    assert not output.exists()
+
+
+def _eval_output_worker(rank, rendezvous, root, mode):
+    os.environ["RANK"] = str(rank)
+    dist.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=2,
+        timeout=datetime.timedelta(seconds=15))
+    root = Path(root)
+    session = TraceEvalSession(_args(
+        root, root / "step_005001_state.pt", root / "out"))
+    session.rows = []
+    try:
+        session.prepare()
+        session.args.iteration = 5000
+        session.args.consumed_valid_samples = 0
+        session._originals = {"setup": lambda: ([_WrappedTiny()], None, None)}
+
+        def audit():
+            if mode == "input" and rank == 1:
+                raise ValueError("injected rank1 input error")
+            session.checkpoint_iteration = 5000
+            session.checkpoint_consumed_valid_samples = 0
+
+        session._audit_checkpoint = audit
+        session._setup_model_and_optimizer()
+        if mode == "publish" and rank == 0:
+            original_write = trace_eval_module._atomic_write
+
+            def fail_write(path, text):
+                if Path(path).name == "DONE":
+                    raise OSError("injected rank0 publication error")
+                return original_write(path, text)
+            trace_eval_module._atomic_write = fail_write
+        session._publish_success({"ok": True})
+        session.fail(RuntimeError("late per-rank failure"))
+        outcome = "success"
+    except TraceEvalError as exc:
+        session.fail(exc)
+        outcome = str(exc)
+    finally:
+        (root / f"outcome-{rank}").write_text(outcome)
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("mode", ["success", "input", "publish", "existing"])
+def test_world2_output_ownership_and_publication(tmp_path, mode):
+    trace = tmp_path / "step_005001_state.pt"
+    torch.save({"meta": {"step": 5001}, "payload": {"w": _weights()}}, trace)
+    if mode == "existing":
+        output = tmp_path / "out"
+        output.mkdir()
+        (output / "DONE").write_text("other run")
+    context = mp.spawn(
+        _eval_output_worker,
+        args=(f"file://{tmp_path / 'rdzv'}", str(tmp_path), mode),
+        nprocs=2, join=False)
+    deadline = time.monotonic() + 60
+    try:
+        while not context.join(timeout=1):
+            assert time.monotonic() < deadline, "Gloo output protocol did not exit"
+    finally:
+        for process in context.processes:
+            if process.is_alive():
+                process.terminate()
+            process.join(timeout=5)
+    outcomes = [(tmp_path / f"outcome-{rank}").read_text() for rank in range(2)]
+    assert outcomes[0] == outcomes[1]
+    output = tmp_path / "out"
+    if mode == "success":
+        assert outcomes == ["success", "success"]
+        assert (output / "DONE").is_file()
+        assert not (output / "FAILED").exists()
+    elif mode == "existing":
+        assert (output / "DONE").read_text() == "other run"
+        assert list(output.iterdir()) == [output / "DONE"]
+    elif mode == "input":
+        assert "rank1 input error" in outcomes[0]
+        assert not output.exists()
+    else:
+        assert "publication error" in outcomes[0]
+        assert not (output / "DONE").exists()
+        assert (output / "FAILED").exists()
+        assert not (output / "error_rank1.json").exists()
 
 
 if __name__ == "__main__":
