@@ -102,7 +102,7 @@ def _add_sga_eval_args(parser: argparse.ArgumentParser):
              "--sga-eval-output (unset keeps stock training).")
     group.add_argument(
         "--sga-eval-output", type=str, default=None,
-        help="existing or new output directory for the atomically published "
+        help="new, nonexistent output directory, created exclusively by rank 0 after validation, for the atomically published "
              "result.json, val_iterations.tsv and DONE (FAILED plus "
              "error.json on failure). The eval-only path requires --load, "
              "--skip-train, --no-load-optim, --bf16, TP=PP=CP=1 with a DP "
@@ -486,17 +486,39 @@ def _add_sga_backend_args(parser: argparse.ArgumentParser):
              "unconditional). A dead knob on the mask backend "
              "(torch_pipelined_mask) — refused when set explicitly.")
     group.add_argument(
-        "--sga-backend-high-priority-group", type=sga_bool, default=False,
-        help="torch_pipelined_index only: run sparse collectives on a twin "
-             "high-priority NCCL group (true selects the legacy "
-             "pipelined_idx_sorted TRANSPORT MODE only — reproducing that "
-             "former configuration also needs index_slices 3; false: legacy "
-             "indexed_sparse on the training world's own group). "
-             "Default false.")
+        "--sga-backend-high-priority-group", type=sga_bool, default=True,
+        help="torch_pipelined_index only: true runs sparse collectives on "
+             "a high-priority twin NCCL process group (the transport the "
+             "concurrent schedule needs); false runs them on the training "
+             "world's own group (the plain transport: serial schedule "
+             "only, no extra communicator residency). Default true.")
     group.add_argument(
         "--sga-backend-index-slices", type=int, default=2,
         help="torch_pipelined_index only: number of idx slices pipelined "
              "against the allreduces (enforced >= 1). Default 2.")
+    group.add_argument(
+        "--sga-backend-schedule", type=str, default="concurrent",
+        choices=("concurrent", "serial"),
+        help="torch_pipelined_index only: how the compact element path "
+             "orders the per-slice allreduces. concurrent = two equal "
+             "slices reduced at once on the high-priority twin pair — the "
+             "validated optimum, defined only for index_slices 2 with "
+             "compact emission on an er/eb layout and refused otherwise; "
+             "serial = one allreduce in flight, the choreography to use "
+             "for any other setting. Default concurrent.")
+    group.add_argument(
+        "--sga-backend-join", type=str, default="optimizer",
+        choices=("eager", "deferred", "optimizer"),
+        help="torch_pipelined_index only: where a grad_sync waits for "
+             "compact allreduces. eager = each bucket is joined before "
+             "the next starts; deferred = all buckets are launched first "
+             "and joined once at the end of the sync; needs the "
+             "concurrent schedule. optimizer (default) defers values until "
+             "two-phase AdamW consumes them; requires canonical BF16/no-scaler "
+             "Megatron, timing_log_level=0 with actual DummyTimers and no "
+             "gradient tail consumers. Otherwise uses concurrent joined "
+             "communication with an explicit fallback log. Timers force joined "
+             "execution; optimizer overlap is then disabled.")
     group.add_argument(
         "--sga-backend-mask-slices", type=int, default=2,
         help="torch_pipelined_mask only: mask slices pipelined against "

@@ -59,6 +59,9 @@ def _seed(over=None):
     to 'update': a None score is an invalid config production refuses at
     validation, and every leg here that builds an optimizer wants one."""
     ns = SimpleNamespace(**{**sga_defaults(), "sga_score": "update",
+                            "sga_backend_high_priority_group": False,
+                            "sga_backend_schedule": "serial",
+                            "sga_backend_join": "eager",
                             **(over or {})})
     ns.train_iters = 1000
     ns.pipeline_model_parallel_size = 1
@@ -399,56 +402,21 @@ def test_torch_pipelined_index_modes_and_mechanics():
           "grow-only, gated prepare/validate_runtime)")
 
 
-def test_resume_fail_closed_refusal_and_hermetic_override():
-    """Resume fail-closed conventions: a load dir WITH a checkpoint tracker
-    is refused (twin-PG residency does not fit a resume run's steady
-    state); cold-start conventions (no dir / dir without tracker) pass;
-    the escape-hatch env overrides. The env var is scrubbed before the
-    refuse assertion and restored afterwards, so the refusal case stays
-    hermetic even when it is pre-exported in the runner's shell (its
-    documented use — 80GB hardware — is exactly exporting it before
-    running the suite)."""
-    import sga.backends.torch_pipelined_index as tpi
-
-    ns = SimpleNamespace
-    base = dict(pipeline_model_parallel_size=1,
-                tensor_model_parallel_size=1,
-                context_parallel_size=1,
-                expert_model_parallel_size=1)
+def test_resume_tracker_does_not_refuse_prepared_twin_transport():
+    """Resume uses the same eager preparation and topology checks as fresh runs."""
     _seed({"sga_backend_high_priority_group": True})
-    be = TorchPipelinedIndexBackend()
-    _seed({})
-    be_plain = TorchPipelinedIndexBackend()
-    with tempfile.TemporaryDirectory() as td:
-        ckpt = os.path.join(td, "checkpoints")
-        os.makedirs(ckpt)
-        # no dir / dir without tracker: cold start, pass
-        be.validate_runtime(ns(**base, load=os.path.join(td, "missing")))
-        be.validate_runtime(ns(**base, load=ckpt))
-        # tracker present: resume, refuse (message names the alternative
-        # AND the documented escape hatch)
-        open(os.path.join(ckpt, "latest_checkpointed_iteration.txt"), "w").write("60")
-        # plain mode is the resume path: no gate applies
-        be_plain.validate_runtime(ns(**base, load=ckpt))
-        # hermetic: scrub any pre-exported escape hatch so the refusal
-        # below tests the default behavior; restore whatever was set.
-        prev = os.environ.pop(tpi._RESUME_OVERRIDE_ENV, None)
+    backend = TorchPipelinedIndexBackend()
+    with tempfile.TemporaryDirectory() as directory:
+        with open(os.path.join(directory, "latest_checkpointed_iteration.txt"), "w") as f:
+            f.write("60")
+        backend.validate_runtime(SimpleNamespace(load=directory))
         try:
-            try:
-                be.validate_runtime(ns(**base, load=ckpt))
-                raise AssertionError("resume accepted")
-            except ValueError as e:
-                assert "high_priority_group" in str(e)
-                assert tpi._RESUME_OVERRIDE_ENV in str(e)
-            os.environ[tpi._RESUME_OVERRIDE_ENV] = "1"
-            be.validate_runtime(ns(**base, load=ckpt))  # override passes
-        finally:
-            if prev is None:
-                os.environ.pop(tpi._RESUME_OVERRIDE_ENV, None)
-            else:
-                os.environ[tpi._RESUME_OVERRIDE_ENV] = prev
-    print("ok: resume fail-closed (cold start passes, tracker refused, "
-          "override honored, env restored)")
+            backend.validate_runtime(SimpleNamespace(load=directory,
+                                                     tensor_model_parallel_size=2))
+        except ValueError:
+            pass
+        else:
+            raise AssertionError("resume must still validate topology")
 
 
 def test_nccl_pipelined_index_decl_and_loud_gates():
@@ -940,6 +908,114 @@ def test_compact_emission_state_invariants():
             raise AssertionError("None from compact backend accepted")
         except SGAEngineError as e:
             assert "values Tensor" in str(e), e
+
+
+def _multi_bucket_chunk(n_buckets=3):
+    """One chunk holding ``n_buckets`` one-param buckets, one group each."""
+    parts = [_FakeChunk(n_params=1) for _ in range(n_buckets)]
+    chunk = parts[0]
+    for i, part in enumerate(parts):
+        part.bucket.bucket_id = i
+    chunk.params = [p for part in parts for p in part.params]
+    chunk.params_with_grad = list(chunk.params)
+    chunk.bucket_groups = [part.group for part in parts]
+    chunk.buffers = [SimpleNamespace(buckets=[part.bucket for part in parts],
+                                     extra_main_grads=[])]
+    chunk.module = SimpleNamespace(
+        named_parameters=lambda: [(f"p{i}", p)
+                                  for i, p in enumerate(chunk.params)])
+    return chunk
+
+
+def test_grad_sync_step_join_defers_every_bucket_and_joins_once():
+    """A backend advertising ``step_join``: grad_sync launches every bucket
+    through ``allreduce_sparse_deferred``, calls ``join_pending()`` exactly
+    once after the last launch, and leaves the compact capture complete;
+    full steps never defer. An exception from a deferred launch joins
+    first and then propagates. With ``step_join`` off the eager loop runs
+    and makes, bucket for bucket, the calls the deferred loop makes."""
+    chunk = _multi_bucket_chunk()
+    mp = _FakeMPOpt(chunk)
+    eng = _build_engine(_ABS_M)
+    eng.attach(chunk)
+    buckets = [group.buckets[0] for group in chunk.bucket_groups]
+    assert len(eng._bucket_states) == len(buckets) == 3
+    calls, returned = [], []
+    sync = eng.backend.allreduce_sparse
+
+    def _record(name, grad, sup, grp, fac, op, key):
+        out = sync(grad, sup, grp, fac, op, key)
+        calls.append((name, key, id(sup), fac, grp))
+        returned.append((name, key, out))
+        return out
+
+    eng.backend.allreduce_sparse = (
+        lambda grad, sup, grp, fac, op, key:
+        _record("eager", grad, sup, grp, fac, op, key))
+    eng.backend.allreduce_sparse_deferred = (
+        lambda grad, sup, grp, fac, op, key:
+        _record("deferred", grad, sup, grp, fac, op, key))
+    eng.backend.join_pending = lambda: calls.append(("join",))
+
+    def _fill():
+        for bucket in buckets:
+            bucket.grad_data.copy_(torch.randn(bucket.grad_data.numel()))
+
+    with _ReplicaWorld(world=1):
+        # start=2, T=3: steps 1-5 full, 6-7 sparse on one support, 8 a
+        # boundary (see test_abs_m_flow_boundaries_and_materialization)
+        for step in range(1, 6):
+            _fill()
+            assert eng.grad_sync(chunk, force_all_reduce=False) is True
+            assert calls == []                    # full steps never defer
+            assert eng.optimizer_step(mp, [chunk], step)[0] is True
+        assert eng.backend.step_join is False
+
+        _fill()
+        assert eng.grad_sync(chunk, force_all_reduce=False) is True
+        eager_calls = list(calls)
+        assert [c[0] for c in eager_calls] == ["eager"] * 3
+        assert [c[1] for c in eager_calls] == [id(b) for b in buckets]
+        assert set(eng._compact_values) == {id(bs) for bs in eng._bucket_states}
+        assert eng.optimizer_step(mp, [chunk], 6)[0] is True
+
+        eng.backend.step_join = True
+        calls.clear()
+        returned.clear()
+        _fill()
+        assert eng.grad_sync(chunk, force_all_reduce=False) is True
+        # every bucket launched first, exactly one join after the last
+        assert [c[0] for c in calls] == ["deferred"] * 3 + ["join"]
+        assert calls[:3] == [("deferred",) + c[1:] for c in eager_calls]
+        assert [name for name, _, _ in returned] == ["deferred"] * 3
+        for _, key, out in returned:
+            assert eng._compact_values[id(eng._bucket_state_of[key])] is out
+        assert set(eng._compact_values) == {id(bs) for bs in eng._bucket_states}
+        assert eng.optimizer_step(mp, [chunk], 7)[0] is True
+
+        calls.clear()
+        _fill()
+        assert eng.grad_sync(chunk, force_all_reduce=False) is True
+        assert calls == []                        # the boundary step is full
+        assert eng.optimizer_step(mp, [chunk], 8)[0] is True
+
+        deferred = eng.backend.allreduce_sparse_deferred
+
+        def _failing(*args, **kwargs):
+            out = deferred(*args, **kwargs)
+            if sum(c[0] == "deferred" for c in calls) == 2:
+                raise RuntimeError("injected deferred failure")
+            return out
+
+        eng.backend.allreduce_sparse_deferred = _failing
+        calls.clear()
+        _fill()
+        try:
+            eng.grad_sync(chunk, force_all_reduce=False)
+            raise AssertionError("the injected failure did not propagate")
+        except RuntimeError as e:
+            assert "injected" in str(e), e
+        assert [c[0] for c in calls] == ["deferred", "deferred", "join"]
 
 
 def test_reselect_boundary_orders_reset_before_activation():

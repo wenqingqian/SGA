@@ -344,8 +344,10 @@ def test_inv4_historical_surface_pinned():
         "sga_backend": ("dense", "str", ()),
         "sga_backend_emission": ("auto", "str", ("auto", "compact", "writeback")),
         "sga_backend_layout": ("auto", "str", ("auto", "er", "eb", "bb")),
-        "sga_backend_high_priority_group": (False, "bool", ()),
+        "sga_backend_high_priority_group": (True, "bool", ()),
         "sga_backend_index_slices": (2, "int", ()),
+        "sga_backend_schedule": ("concurrent", "str", ("concurrent", "serial")),
+        "sga_backend_join": ("optimizer", "str", ("eager", "deferred", "optimizer")),
         "sga_backend_mask_slices": (2, "int", ()),
         "sga_backend_timer": (None, "str", ()),
         "sga_eval_trace_state": (None, "str", ()),
@@ -600,7 +602,9 @@ def test_inv5_zero_arg_construction_backstops():
     set_args(_seed({"sga_backend": "torch_pipelined_index"}))
     assert build_backend_plugin("torch_pipelined_index").emission == "compact"
     set_args(_seed({"sga_backend": "torch_pipelined_index",
-                    "sga_backend_emission": "writeback"}))
+                    "sga_backend_emission": "writeback",
+                    "sga_backend_schedule": "serial",
+                    "sga_backend_join": "eager"}))
     assert build_backend_plugin(
         "torch_pipelined_index").emission == "writeback"
     set_args(_seed({"sga_backend": "torch_pipelined_mask"}))

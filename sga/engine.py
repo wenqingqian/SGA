@@ -17,6 +17,13 @@ optimizer_step ordering contract (frozen):
     _copy_main_params_to_model_params -> selective reset (old support first,
     then switch) -> return (success, grad_norm, num_zeros)
 
+grad_sync contract: eager joins each bucket; deferred launches all buckets
+then joins before returning. Eligible optimizer mode retains compact handles
+across the optimizer entry. Its pack-only events protect prepare_grads;
+per-bucket AR events protect the original norm reduction and selected update.
+Inactive AdamW runs after pack completion and before waiting for values.
+All handles drain before copy-back/reset, including exception paths.
+
 A failed step returns (False, None, None), fully clears the buffers and
 consumes its cycle position without performing a reselection (this fork's
 train loop advances the iteration past a failed step — it is skipped, not
@@ -47,6 +54,7 @@ whose RNG-freedom is asserted), and a full end-of-step clear. See
 
 import json
 import os
+from functools import wraps
 
 import torch
 
@@ -235,6 +243,11 @@ class SGAEngine:
         # outlive the pack that wrote it.
         self._compact_values = {}
         self._compact_values_step = None
+        self._compact_handles = {}
+        self._optimizer_overlap = False
+        self.optimizer_overlap_steps = 0
+        self._poisoned = False
+        self._overlap_messages = set()
         self._mask_pool = None            # per-bucket [slot_a, slot_b] uint8 pair (lazy)
         self._mask_turn = 0               # active slot index (flips at activate)
         self._idx_pools = None            # per-bucket grow-only IndexPool list (lazy)
@@ -246,6 +259,8 @@ class SGAEngine:
         self._step_full = None            # set at grad_sync, consumed at optimizer_step
         self._step_forced = False
         self._mp_opt = None
+        self._optimizer_wrapper = None
+        self._guarded_exports = set()
         self._log_num_zeros = None        # resolved from args at first step
         # Layer-1 count guard toggle (sga_checks_count_guard, default on).
         self._count_guard = cfg.sga_checks_count_guard
@@ -415,6 +430,7 @@ class SGAEngine:
 
     def grad_sync(self, model_chunk, force_all_reduce: bool) -> bool:
         """Call point 2. True = engine handled every group of this chunk."""
+        self._assert_healthy()
         if id(model_chunk) not in self._chunks:
             return False
         if self._shadow:
@@ -437,6 +453,10 @@ class SGAEngine:
         # multi-chunk syncs accumulate instead of clobbering each other.
         if self._compact_values_step != step:
             self._compact_values = {}
+            self._compact_handles = {}
+            self._optimizer_overlap = (not full and self._overlap_eligible(step))
+            if self._optimizer_overlap:
+                self._install_export_guards()
             self._compact_values_step = step
 
         if full:
@@ -450,6 +470,9 @@ class SGAEngine:
         # the backend instance's RESOLVED emission (inherent_emission is
         # only the inherent default; torch_pipelined_index switches)
         compact = self.backend.emission == "compact"
+        if compact and getattr(self.backend, "step_join", False):
+            self._grad_sync_step_join(model_chunk, avg, reduce_op)
+            return True
         for bucket_key, bs in self._chunk_buckets(model_chunk):
             support = self._active_support.buckets[bs.support_index]
             factor = 1.0 if avg else bs.gradient_scaling_factor
@@ -457,18 +480,48 @@ class SGAEngine:
                 bs.grad_data, support, bs.dp_group, factor, reduce_op, key=bucket_key,
             )
             if compact:
-                # The declared contract: a compact backend ALWAYS returns a
-                # Tensor (empty when nothing was selected — None is the
-                # writeback backends' signature and must not alias it).
-                if not isinstance(out, torch.Tensor):
-                    raise SGAEngineError(
-                        "compact-emission backend returned "
-                        f"{type(out).__name__} instead of a values Tensor — "
-                        "the clip/grad_correct compact paths would silently "
-                        "consume a stale buffer"
-                    )
-                self._compact_values[id(bs)] = out
+                self._capture_compact(bs, out)
         return True
+
+    def _capture_compact(self, bs, out) -> None:
+        """Record one bucket's compact result under the declared contract:
+        a compact backend ALWAYS returns a Tensor (empty when nothing was
+        selected — None is the writeback backends' signature and must not
+        alias it)."""
+        if not isinstance(out, torch.Tensor):
+            raise SGAEngineError(
+                "compact-emission backend returned "
+                f"{type(out).__name__} instead of a values Tensor — "
+                "the clip/grad_correct compact paths would silently "
+                "consume a stale buffer"
+            )
+        self._compact_values[id(bs)] = out
+
+    def _grad_sync_step_join(self, model_chunk, avg, reduce_op) -> None:
+        """Launch buckets together; optimizer mode retains their handles.
+
+        Other join modes drain before returning. Every exception drains,
+        including failures after only part of the chunk has launched.
+        """
+        succeeded = False
+        try:
+            for bucket_key, bs in self._chunk_buckets(model_chunk):
+                support = self._active_support.buckets[bs.support_index]
+                factor = 1.0 if avg else bs.gradient_scaling_factor
+                out = self.backend.allreduce_sparse_deferred(
+                    bs.grad_data, support, bs.dp_group, factor, reduce_op,
+                    key=bucket_key)
+                self._capture_compact(bs, out)
+                if self._optimizer_overlap:
+                    self._compact_handles[id(bs)] = self.backend.pending_handles[bucket_key]
+            succeeded = True
+        except BaseException:
+            if self._optimizer_overlap:
+                self._poisoned = True
+            raise
+        finally:
+            if not succeeded or not self._optimizer_overlap:
+                self.backend.join_pending()
 
     def _chunk_buckets(self, model_chunk):
         """(persistent key, BucketState) for the chunk's buckets."""
@@ -483,6 +536,25 @@ class SGAEngine:
     # --------------------------------------------------------- optimizer step
 
     def optimizer_step(self, optimizer, model_chunks, iteration: int):
+        self._assert_healthy()
+        self._overlap_mutating = False
+        try:
+            return self._optimizer_step_impl(optimizer, model_chunks, iteration)
+        except BaseException:
+            if self._overlap_mutating or self._optimizer_overlap:
+                self._poisoned = True
+            raise
+        finally:
+            if self._compact_handles:
+                try:
+                    self.backend.join_pending()
+                except BaseException:
+                    self._poisoned = True
+                    raise
+                finally:
+                    self._compact_handles = {}
+
+    def _optimizer_step_impl(self, optimizer, model_chunks, iteration: int):
         """Call point 3 (frozen ordering contract; see module docstring).
 
         Resume-relative accounting: the engine's counter is seeded from the
@@ -509,8 +581,13 @@ class SGAEngine:
 
         # 1. prepare (copy + unscale + inf check + scaler update). NOTE: the
         # megatron contract returns found_inf (True = BAD), not success.
+        if self._optimizer_overlap:
+            for handle in self._compact_handles.values():
+                handle.wait_packed()
         found_inf = mp_opt.prepare_grads()
         if found_inf:
+            if self._optimizer_overlap:
+                self.backend.join_pending()
             self._full_clear(model_chunks)
             self._iter = iteration
             # Symmetric with the success path: no stale phase flags can leak
@@ -519,6 +596,21 @@ class SGAEngine:
             self._step_full = None
             self._step_forced = False
             return (False, None, None)
+
+        overlap_ctx = None
+        if self._optimizer_overlap:
+            self._validate_overlap_aliases(mp_opt, prepared=True)
+            # Refresh initializes state and advances the shared step: every
+            # failure from here is an irreversible partial optimizer step.
+            self._overlap_mutating = True
+            records = self._refresh_records(mp_opt)
+            overlap_ctx = OptContext(
+                records=records, phase="sparse", support=self._active_support,
+                bucket_states=self._bucket_states,
+                fold_window=self._cycle.fold_window,
+                next_step_is_full=self._cycle.is_full(step + 1),
+                apply_coeff=1.0, compact_values=self._compact_values)
+            self.opt.sparse_inactive_step(overlap_ctx)
 
         # 2. masked clip (single shared service; unconditional DP-bitwise fix).
         # Sparse steps get the coeff back for grad_correct's fused multiply
@@ -557,7 +649,8 @@ class SGAEngine:
                 self._restore_compact_invariant(rebuilt)
 
         # 4. The optimizer template owns the entire inner step.
-        records = self._refresh_records(mp_opt)
+        records = (overlap_ctx.records if overlap_ctx is not None
+                   else self._refresh_records(mp_opt))
         next_full = self._cycle.is_full(step + 1)
         opt_ctx = OptContext(
             records=records,
@@ -573,6 +666,12 @@ class SGAEngine:
         )
         if was_full:
             self.opt.full_step(opt_ctx)
+        elif overlap_ctx is not None:
+            overlap_ctx.apply_coeff = sparse_coeff
+            self.opt.sparse_selected_step(overlap_ctx)
+            self.backend.join_pending()
+            self.optimizer_overlap_steps += 1
+            self._overlap_log("active", "optimizer overlap active (two-phase AdamW)")
         else:
             self.opt.sparse_step(opt_ctx)
 
@@ -935,6 +1034,164 @@ class SGAEngine:
             self._idx_pools = [IndexPool() for _ in self._bucket_states]
         return self._idx_pools[i]
 
+    def _install_export_guards(self):
+        """Reject model-only and optimizer exports after an irreversible step failure."""
+        owners = [self._optimizer_wrapper, self._mp_opt]
+        for chunk in self._chunks.values():
+            owner = chunk
+            seen = set()
+            while owner is not None and id(owner) not in seen:
+                seen.add(id(owner))
+                owners.append(owner)
+                owner = getattr(owner, "module", None)
+        for owner in owners:
+            if owner is None:
+                continue
+            for name in ("state_dict", "sharded_state_dict",
+                         "state_dict_for_save_checkpoint"):
+                key = (id(owner), name)
+                original = getattr(owner, name, None)
+                if key in self._guarded_exports or not callable(original):
+                    continue
+                @wraps(original)
+                def guarded(*args, _original=original, **kwargs):
+                    self._assert_healthy()
+                    return _original(*args, **kwargs)
+                setattr(owner, name, guarded)
+                self._guarded_exports.add(key)
+
+    def _assert_healthy(self):
+        if self._poisoned:
+            raise SGAEngineError("SGA optimizer partial step: engine poisoned; "
+                                 "training and checkpoint export are forbidden")
+
+    def _overlap_log(self, key, message):
+        if key not in self._overlap_messages:
+            self._overlap_messages.add(key)
+            if self._rank == 0:
+                print(f"[SGA] {message}", flush=True)
+
+    def _validate_overlap_aliases(self, mp_opt, prepared=False):
+        spans = []
+        if len(mp_opt.float16_groups) != len(mp_opt.fp32_from_float16_groups):
+            raise SGAEngineError("optimizer overlap: mismatched optimizer groups")
+        if any(p.requires_grad for group in getattr(mp_opt, "fp32_from_fp32_groups", [])
+               for p in group):
+            raise SGAEngineError("optimizer overlap: native FP32 parameter is unsupported")
+        for models, mains in zip(mp_opt.float16_groups,
+                                 mp_opt.fp32_from_float16_groups):
+            if len(models) != len(mains):
+                raise SGAEngineError("optimizer overlap: mismatched parameter groups")
+            for model, main in zip(models, mains):
+                loc = self._param_locations.get(id(model))
+                if loc is None:
+                    raise SGAEngineError("optimizer overlap: missing bucket mapping")
+                bs, start, end = loc
+                expected = bs.grad_data[start:end]
+                grad = main.grad if prepared else getattr(model, "main_grad", None)
+                if (model.dtype != torch.bfloat16 or main.dtype != torch.float32
+                        or grad is None or grad.dtype != torch.float32
+                        or not grad.is_contiguous() or not main.is_contiguous()
+                        or not bs.grad_data.is_contiguous()
+                        or grad.numel() != end - start
+                        or grad.data_ptr() != expected.data_ptr()):
+                    raise SGAEngineError("optimizer overlap: main_grad must alias "
+                                         "the contiguous FP32 bucket offset")
+                for tensor in (model, main):
+                    lo = tensor.data_ptr()
+                    hi = lo + tensor.numel() * tensor.element_size()
+                    if any(lo < old_hi and old_lo < hi for old_lo, old_hi in spans):
+                        raise SGAEngineError("optimizer overlap: shared parameter storage")
+                    spans.append((lo, hi))
+                if any(getattr(model, key, False) for key in
+                       ("shared", "shared_embedding", "flextron_router_pp_sync",
+                        "pipeline_parallel")):
+                    raise SGAEngineError("optimizer overlap: shared/tail-consumer parameter")
+
+    def _overlap_eligible(self, step):
+        if getattr(self.backend, "join_request", None) != "optimizer":
+            return False
+        reason = None
+        try:
+            from megatron.training import get_args, get_timers
+            from megatron.core.timers import DummyTimer
+            from megatron.core.optimizer.optimizer import (
+                Float16OptimizerWithFloat16Params, MixedPrecisionOptimizer)
+            args = get_args()
+            mp = self._mp_opt
+            if self._shadow or self._step_full or self._step_forced:
+                reason = "full/forced/shadow step"
+            elif type(mp) is not Float16OptimizerWithFloat16Params:
+                reason = "canonical Float16OptimizerWithFloat16Params required"
+            elif (mp.grad_scaler is not None or mp.is_stub_optimizer
+                  or getattr(mp.prepare_grads, "__func__", None)
+                  is not MixedPrecisionOptimizer.prepare_grads
+                  or getattr(mp._copy_model_grads_to_main_grads, "__func__", None)
+                  is not Float16OptimizerWithFloat16Params._copy_model_grads_to_main_grads):
+                reason = "scaler/stub/unknown prepare wrapper"
+            elif not all(callable(getattr(self.opt, name, None)) for name in
+                         ("sparse_inactive_step", "sparse_selected_step")):
+                reason = "optimizer has no two-phase compact capability"
+            elif backend_timer.active():
+                reason = "backend timer synchronizes communication"
+            elif getattr(args, "timing_log_level", None) != 0:
+                reason = "timing_log_level must be 0; real timers synchronize CUDA"
+            elif (self.backend.resolved_schedule != "concurrent"
+                  or not self.backend.step_join):
+                reason = "concurrent compact twin pair unavailable"
+            elif any(os.environ.get(key, "0") != "0" for key in
+                     ("CUDA_LAUNCH_BLOCKING", "TORCH_NCCL_BLOCKING_WAIT")):
+                reason = "blocking CUDA/NCCL launch environment"
+            elif self._trace is not None and any(self._trace.wants(step)):
+                reason = "trace requests pre-commit state or gradients"
+            elif getattr(args, "empty_unused_memory_level", 0) != 0:
+                reason = "empty_unused_memory_level must be 0"
+            elif any(getattr(args, key, False) for key in (
+                    "calculate_per_token_loss", "vision_pretraining",
+                    "fine_grained_activation_offloading", "activation_offload",
+                    "dump_recompute", "dump_recompute_activations",
+                    "conditional_embedder", "flextron", "save_wgrads")):
+                reason = "unsupported gradient tail consumer"
+            elif any(getattr(args, key, 1) != 1 for key in (
+                    "pipeline_model_parallel_size", "tensor_model_parallel_size",
+                    "context_parallel_size", "expert_model_parallel_size")):
+                reason = "optimizer overlap requires DP-only topology"
+            else:
+                timers = get_timers()
+                timer_sets = [timers, mp.config.timers]
+                for chunk in self._chunks.values():
+                    config = getattr(chunk, "config", None)
+                    if config is not None:
+                        timer_sets.append(getattr(config, "timers", None))
+                        if any(getattr(config, key, False) for key in (
+                                "has_cond_embedder", "fine_grained_activation_offloading",
+                                "dump_recompute", "moe_router_enable_expert_bias")):
+                            reason = "unsupported model gradient tail consumer"
+                names = ("all-grads-sync", "forward-backward", "optimizer",
+                         "optimizer-copy-to-main-grad")
+                if any(type(ts(name, log_level=1)) is not DummyTimer
+                       for ts in timer_sets if ts is not None for name in names):
+                    reason = "actual L1 timer is not DummyTimer"
+                elif reason is None:
+                    self._validate_overlap_aliases(mp)
+        except (ImportError, AttributeError, TypeError, AssertionError, SGAEngineError) as exc:
+            reason = str(exc)
+        # A local capability failure must not send ranks down different
+        # collective calendars. Vote before launching or mutating anything.
+        eligible = reason is None
+        group = self._dp_cp_group()
+        if torch.distributed.is_initialized() and group is not None:
+            vote = torch.tensor([int(eligible)], dtype=torch.int32,
+                                device=self._bucket_states[0].grad_data.device)
+            torch.distributed.all_reduce(vote, op=torch.distributed.ReduceOp.MIN,
+                                         group=group)
+            eligible = bool(vote.item())
+        if not eligible:
+            self._overlap_log(reason or "peer capability",
+                              "optimizer overlap disabled; concurrent joined "
+                              "fallback: " + (reason or "peer capability rejection"))
+        return eligible
+
     def _unwrap_optimizer(self, optimizer):
         """Unwrap ChainedOptimizer-of-1 (get_megatron_optimizer ALWAYS chains,
         even for one optimizer) and verify the structural contract; the inner
@@ -960,6 +1217,7 @@ class SGAEngine:
             f"{type(torch_opt).__name__}"
         )
         self._mp_opt = inner
+        self._optimizer_wrapper = optimizer
         return inner
 
     def _refresh_records(self, mp_opt):
@@ -1128,6 +1386,9 @@ class SGAEngine:
                     )
                 if id(rec.bucket_state) not in compact_seen:
                     compact_seen.add(id(rec.bucket_state))
+                    handle = self._compact_handles.get(id(rec.bucket_state))
+                    if handle is not None:
+                        handle.wait_values()
                     if vals.numel() > 0:
                         compact_norm_sq_contribution(vals, total_norm_sq)
                 # Zero selection contributes exactly zero, same as the

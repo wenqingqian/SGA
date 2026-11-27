@@ -25,7 +25,12 @@ Runs the real collectives through torchrun:
   equal to the serial choreography on values and the dense buffer over a
   support sweep (k == 0, 1, 2, odd, sparse), on repeated calls reusing
   the persistent buffer, and through launch_compact() joined or consumed
-  range by range off another stream.
+  range by range off another stream;
+- the deferred join: several buckets withheld through
+  allreduce_sparse_deferred and completed by one join_pending() are
+  bitwise the eager path; after an exception the join still runs and the
+  same bucket key is reusable; with the backend timer active the
+  deferred call is the timed eager one.
 
 Run: python tests/test_backend_dist.py   (re-execs itself under torchrun)
 """
@@ -58,12 +63,91 @@ from sga.support import BucketSupport
 def _seed(**over):
     """Seed the sga singleton for a zero-arg backend build
     (backends read their knobs off sga.config.get_args())."""
-    set_args(SimpleNamespace(**{**sga_defaults(), **over}))
+    set_args(SimpleNamespace(**{**sga_defaults(),
+        "sga_backend_high_priority_group": False,
+        "sga_backend_schedule": "serial", "sga_backend_join": "eager", **over}))
 
 
 def _engine_like():
     """Minimal stand-in exposing only what _check_counts touches."""
     return SimpleNamespace()
+
+
+def _test_optimizer_overlap_steps(device, group):
+    from test_engine_unit import _FakeChunk, _FakeMPOpt, _ABS_M, _build_engine
+    from sga.support import Support
+
+    def make(join):
+        torch.manual_seed(990)
+        parts = [_FakeChunk(n_params=2) for _ in range(3)]
+        for i, part in enumerate(parts):
+            part.bucket.grad_data = part.bucket.grad_data.to(device)
+            part.bucket.bucket_id = i
+            part.bucket.gradient_scaling_factor = 0.5
+            part.group.data_parallel_group = group
+            for p, (start, end) in part.bucket.param_to_index.items():
+                p.data = p.data.to(device=device, dtype=torch.bfloat16)
+                p.main_grad = part.bucket.grad_data[start:end].view_as(p)
+        chunk = parts[0]
+        chunk.params = [p for part in parts for p in part.params]
+        chunk.params_with_grad = list(chunk.params)
+        chunk.bucket_groups = [part.group for part in parts]
+        chunk.buffers = [SimpleNamespace(buckets=[part.bucket for part in parts],
+                                        extra_main_grads=[])]
+        chunk.module = SimpleNamespace(named_parameters=lambda: [
+            (f"p{i}", p) for i, p in enumerate(chunk.params)])
+        def dense(force_all_reduce=False):
+            for part in parts:
+                dist.all_reduce(part.bucket.grad_data, group=group)
+                part.bucket.grad_data.mul_(0.5)
+        chunk.finish_grad_sync = dense
+        engine = _build_engine(_ABS_M, extra={
+            "sga_backend_high_priority_group": True,
+            "sga_backend_schedule": "concurrent", "sga_backend_join": join,
+            "sga_backend_layout": "er"})
+        engine._dp_cp_group = lambda: group
+        engine._tp_group = lambda: None
+        engine._stats_group = lambda optimizer: None
+        engine._log_num_zeros = False
+        mp = _FakeMPOpt(chunk)
+        mp.config.clip_grad = 0.1
+        engine.attach(chunk)
+        assert engine.backend.resolved_schedule == "concurrent"
+        assert engine.backend.step_join == (join == "optimizer")
+        # Synthetic wrapper tests the complete production execution service;
+        # canonical Megatron eligibility has a separate CPU capability matrix.
+        engine._overlap_eligible = lambda step: join == "optimizer"
+        return engine, chunk, mp, parts
+
+    fast, chunk, mp, parts = make("optimizer")
+    joined, ref_chunk, ref_mp, ref_parts = make("eager")
+    for step in range(1, 10):
+        mp.config.clip_grad = ref_mp.config.clip_grad = (0.1 if step % 2 == 0 else 1e6)
+        for i, (part, ref_part) in enumerate(zip(parts, ref_parts)):
+            g = torch.linspace(-2, 3, part.bucket.grad_data.numel(), device=device)
+            g = g * (step + i + dist.get_rank())
+            part.bucket.grad_data.add_(g)
+            ref_part.bucket.grad_data.add_(g)
+        for engine, model, optimizer in ((fast, chunk, mp), (joined, ref_chunk, ref_mp)):
+            engine.grad_sync(model, False)
+            engine.optimizer_step(optimizer, [model], step)
+        torch.cuda.synchronize()
+        for p, q in zip(mp.main_params, ref_mp.main_params):
+            assert torch.equal(p, q), ("weight", step)
+            for key in ("exp_avg", "exp_avg_sq"):
+                assert torch.equal(mp.optimizer.state[p][key],
+                                   ref_mp.optimizer.state[q][key]), (key, step)
+            assert p.grad.data_ptr() == fast._param_locations[id(
+                next(r.model_param for r in fast._records if r.main_param is p))][0].grad_data[
+                    next(r.start for r in fast._records if r.main_param is p):].data_ptr()
+        for part, ref_part in zip(parts, ref_parts):
+            assert torch.equal(part.bucket.grad_data, ref_part.bucket.grad_data), step
+        if fast._active_support is not None:
+            for a, b in zip(fast._active_support.buckets, joined._active_support.buckets):
+                assert torch.equal(a.mask_u8, b.mask_u8), step
+    assert fast.optimizer_overlap_steps == 3
+    if dist.get_rank() == 0:
+        print("ok: two-phase engine vs joined: 3 buckets/6 records, clip/fold/boundary/alias")
 
 
 def main():
@@ -454,10 +538,9 @@ def main():
                for t in twins)
     assert len(conc._ar_streams) == 2 and conc._side is not None
 
-    # any other configuration keeps the single-twin attach state — no
-    # second twin, no streams — and resolves to serial
+    # Serial writeback keeps the single-twin attach state.
     _seed(sga_backend_high_priority_group=True, sga_backend_layout="er",
-          sga_backend_schedule="concurrent",
+          sga_backend_schedule="serial",
           sga_backend_emission="writeback")
     solo = TorchPipelinedIndexBackend()
     solo.prepare(group, device=device)
@@ -556,7 +639,8 @@ def main():
         assert handle.bounds == equal_k
         assert len(handle.ar_done) == 2
         assert all(e is not None for e in handle.ar_done)
-        assert handle.side_done is not None
+        assert all(e is not None for e in handle.pack_ready)
+        assert (handle.side_done is not None) == (backend is conc)
         assert handle.ranges == build_aligned_ranges(support, equal_k)
         validate_aligned_ranges(handle.ranges, support, equal_k)
         assert handle.ranges == (AlignedRange(0, k // 2, 0, cut, (0,)),
@@ -654,11 +738,99 @@ def main():
         assert kept is None or conc._gather_bufs[80] is kept
         kept = conc._gather_bufs[80]
 
+    # --- deferred join: every bucket launched, one join at the end -------
+    # Every leg compares bitwise against the eager path on the same inputs.
+    _seed(sga_backend_high_priority_group=True, sga_backend_layout="er",
+          sga_backend_schedule="concurrent", sga_backend_join="deferred")
+    defr = TorchPipelinedIndexBackend()
+    assert defr.step_join is False                # nothing wired yet
+    assert _share(defr) == "concurrent" and defr.step_join is True
+    assert defr._pending == []
+    # a group the pair was never built for is refused before any launch
+    try:
+        defr.allreduce_sparse_deferred(local.clone(), support, None, factor,
+                                       op, key=95)
+        raise AssertionError("deferred call accepted for a group without "
+                             "the pair")
+    except ValueError as e:
+        assert "deferred join" in str(e), e
+    assert defr._pending == []
+
+    def _rank_vec(seed, numel):
+        return torch.randn(numel, generator=torch.Generator().manual_seed(
+            seed)).to(device)
+
+    withheld = (support, sweep[6], sweep[7], big)
+    eager_vals, eager_dense, truths = [], [], []
+    for i, sup in enumerate(withheld):
+        numel = sup.mask_u8.numel()
+        mine = _rank_vec(400 + 10 * i + rank, numel)
+        other = _rank_vec(400 + 10 * i + 1 - rank, numel)
+        g_e = mine.clone()
+        eager_vals.append(ser.allreduce_sparse(g_e, sup, group, factor, op,
+                                               key=200 + i))
+        eager_dense.append(g_e)
+        truths.append(((mine + other) * factor)[sup.mask_u8 > 0])
+    torch.cuda.synchronize()
+
+    held_vals, held_dense = [], []
+    for i, sup in enumerate(withheld):
+        g_d = _rank_vec(400 + 10 * i + rank, sup.mask_u8.numel()).clone()
+        held_vals.append(defr.allreduce_sparse_deferred(
+            g_d, sup, group, factor, op, key=300 + i))
+        held_dense.append(g_d)
+    # per bucket: both slices' completion events and the side tail
+    assert len(defr._pending) == len(withheld)
+    defr.join_pending()
+    assert defr._pending == []
+    defr.join_pending()                          # idempotent
+    torch.cuda.synchronize()
+    for out_e, g_e, out_d, g_d, truth in zip(eager_vals, eager_dense,
+                                             held_vals, held_dense, truths):
+        assert torch.equal(out_d, out_e) and torch.equal(out_d, truth)
+        assert torch.equal(g_d, g_e)
+
+    # an exception after a launch: grad_sync joins before it re-raises, and
+    # the same bucket key is safe to reuse right after
+    class _Injected(Exception):
+        pass
+
+    mine = _rank_vec(500 + rank, n)
+    other = _rank_vec(500 + 1 - rank, n)
+    g_x = mine.clone()
+    try:
+        held = defr.allreduce_sparse_deferred(g_x, support, group, factor,
+                                              op, key=300)
+        raise _Injected()
+    except _Injected:
+        assert len(defr._pending) == 1
+        defr.join_pending()
+    assert defr._pending == []
+    held = held.clone()        # it views key 300's buffer, reused below
+    mine2 = _rank_vec(510 + rank, n)
+    other2 = _rank_vec(510 + 1 - rank, n)
+    g_y = mine2.clone()
+    again = defr.allreduce_sparse(g_y, support, group, factor, op, key=300)
+    torch.cuda.synchronize()
+    assert torch.equal(held, ((mine + other) * factor)[active])
+    assert torch.equal(g_x[~active], mine[~active])
+    assert torch.equal(g_x[active], torch.zeros_like(g_x[active]))
+    assert torch.equal(again, ((mine2 + other2) * factor)[active])
+    assert torch.equal(g_y[~active], mine2[~active])
+    assert torch.equal(g_y[active], torch.zeros_like(g_y[active]))
+
     if rank == 0:
         print("ok: twin-pair concurrent schedule — bitwise equal to serial "
               "on values and dense buffer (k in {0, 1, 2, odd, sparse}; "
               "factor 1.0; AVG), launch_compact joined and range-wise, "
               "repeated calls reuse the buffer")
+        print("ok: deferred join — 4 buckets withheld then joined once are "
+              "bitwise the eager path; exception path joins and the same "
+              "key is reusable")
+
+    # Complete engine steps: multiple buckets/records, real clipping and
+    # fold-before-boundary, support reselection and FP32 gradient aliasing.
+    _test_optimizer_overlap_steps(device, group)
 
     # --- backend_timer on: identical results + records ------
     # The instrument must not change what the backend computes
@@ -753,6 +925,26 @@ def main():
                 f"{api}/{ph}={by_key[(api, ph)]['wall_ms']:.3f}ms"
                 for api in ("index", "block")
                 for ph in ("prescale", "sparse")))
+
+    # --- deferred join under the timer: the timed eager call --------------
+    # The timer brackets a region with a device sync and a calling-stream
+    # record, so the deferred call must not withhold its join.
+    assert backend_timer.active() and defr.step_join is True
+    g_d = local.clone()
+    out_d = defr.allreduce_sparse_deferred(g_d, support, group, factor, op,
+                                           key=96)
+    assert defr._pending == []
+    seen = out_d.clone()                          # joined: readable at once
+    torch.cuda.synchronize()
+    assert torch.equal(seen, expected_selected[active])
+    assert torch.equal(g_d[~active], local[~active])
+    assert torch.equal(g_d[active], torch.zeros_like(g_d[active]))
+    with open(rec_path) as f:
+        drecs = [r for r in (json.loads(x) for x in f if x.strip())
+                 if r["backend"] == "torch_pipelined_index"
+                 and r["bucket"] == 96]
+    assert len(drecs) == 1 and drecs[0]["phase"] == "sparse", drecs
+    assert not drecs[0].get("error"), drecs
     backend_timer.reset()  # back to off (closes the record file)
     dist.barrier()
 

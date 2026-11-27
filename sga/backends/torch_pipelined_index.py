@@ -3,11 +3,11 @@
 
 One backend, two transport modes chosen by ``high_priority_group``:
 
-- ``false`` (default): collectives run on the training world's existing
+- ``false``: collectives run on the training world's existing
   DP-CP group — the legacy ``indexed_sparse`` transport. With the default
   ``index_slices: 2`` the split is the bucket-midpoint partition
   (``support.split``).
-- ``true``: collectives run on a twin NCCL process group over the same
+- ``true`` (default): collectives run on a twin NCCL process group over the same
   ranks created with ``ProcessGroupNCCL.Options(is_high_priority_stream=
   True)`` — the legacy ``pipelined_idx_sorted`` transport (compact payloads
   do not queue behind the training stream's communicator). The
@@ -67,6 +67,16 @@ that configuration.
   GPU for the life of the process and the pair's fixed creation order
   on every rank.
 
+JOIN (``join_request`` -> ``step_join``, eager|deferred|optimizer): where a
+grad_sync waits for the compact allreduces. ``deferred`` needs the
+``concurrent`` schedule: every bucket of the sync is launched before
+the first join (``allreduce_sparse_deferred``), so a later bucket's
+packs overlap an earlier bucket's transfers, and ``join_pending()``
+completes them all before the sync returns. ``optimizer`` (default)
+withholds the join across the optimizer entry only when the engine proves
+its two-phase AdamW capability; otherwise concurrent communication is joined
+at sync end with an explicit fallback diagnostic.
+
 Twin-mode runtime gates (probed via the optional ``validate_runtime`` /
 ``prepare`` hooks, only active when ``high_priority_group`` is true):
 
@@ -74,11 +84,6 @@ Twin-mode runtime gates (probed via the optional ``validate_runtime`` /
   ``new_group`` is a world collective every rank must enter in one
   deterministic global order; provable only under a single DP-CP group
   spanning the whole world (see ``validate_runtime``).
-- Resume runs are refused on memory grounds: the resident twin
-  communicators, one or a pair (override:
-  ``SGA_ALLOW_RESUME_PIPELINED=1`` on hardware with headroom; the
-  plain-group mode needs no override — turn this backend's
-  ``high_priority_group`` off instead).
 
 The twin group is created EAGERLY by ``prepare()`` at attach time —
 symmetrically on every rank, the concurrent pair always as index 0 then
@@ -95,7 +100,7 @@ import os
 
 import torch
 
-from sga.backends import COMM_WARMUP_ENV, RESUME_OVERRIDE_ENV
+from sga.backends import COMM_WARMUP_ENV
 from sga.backends.aligned_ranges import build_aligned_ranges
 from sga.config import get_args
 from sga.kernels import (gather_selected_blocks, pack_selected,
@@ -103,12 +108,6 @@ from sga.kernels import (gather_selected_blocks, pack_selected,
 from sga.plugins import resolve_emission
 from sga import backend_timer
 
-# Escape hatch for the resume fail-closed in twin mode. Parsed as exactly
-# "1": any other value — "yes" included — keeps the safe refusal. Must be
-# set identically on every rank (export via env.sh, not per-node): a
-# partial export raises on only some ranks while the rest proceed into the
-# next world collective.
-_RESUME_OVERRIDE_ENV = RESUME_OVERRIDE_ENV
 # Emergency/diagnostic bypass for the twin-PG warmup. Parsed as exactly "1"
 # (the unset default); any OTHER value disables the warmup. Must be set
 # identically on every rank: ranks that skip the warmup's blocking
@@ -130,6 +129,8 @@ _CONCURRENT_SLICES = 2
 # Resolved element layouts; 'auto' cannot tell the element path from the
 # block path at prepare() time.
 _ELEMENT_LAYOUTS = ("er", "eb")
+# Join requests: the vocabulary of ``join_request``.
+_JOINS = ("eager", "deferred", "optimizer")
 
 
 def _record(stream):
@@ -147,20 +148,24 @@ class CompactLaunch:
     ``values`` is the ``buf[:k]`` view and ``bounds[p]`` slice p's
     ``[lo, hi)`` segment of it. ``ar_done[p]`` completes once slice p's
     pack and allreduce are done (None for an empty slice);
-    ``side_done`` once the side stream's work is done (None when none
-    ran). Events are recorded on the stream that produced the data, and
+    ``pack_ready[p]`` completes only the gather/zero stores;
+    ``side_done`` aliases the side pack event and contains no AR dependency. Events are recorded on the stream that produced the data, and
     a slice's pack zeroes its selected coordinates of the dense grad
     buffer on the stream that packed it: a consumer on another stream
     waits on the events it depends on before reading ``values`` or the
     dense buffer.
     """
 
-    __slots__ = ("values", "bounds", "ar_done", "side_done", "_support",
-                 "_ranges")
+    __slots__ = ("values", "bounds", "pack_ready", "ar_done", "side_done",
+                 "_support", "_ranges", "refs", "_release")
 
-    def __init__(self, values, bounds, ar_done, side_done, support):
+    def __init__(self, values, bounds, ar_done, side_done, support,
+                 pack_ready=(), refs=(), release=None):
         self.values = values
         self.bounds = bounds
+        self.pack_ready = pack_ready
+        self.refs = refs
+        self._release = release
         self.ar_done = ar_done
         self.side_done = side_done
         self._support = support
@@ -176,15 +181,30 @@ class CompactLaunch:
             self._ranges = build_aligned_ranges(self._support, self.bounds)
         return self._ranges
 
-    def join(self):
-        """Order the current stream after every event; return ``values``."""
-        events = tuple(e for e in self.ar_done if e is not None)
-        if self.side_done is not None:
-            events += (self.side_done,)
+    @staticmethod
+    def _wait(events, stream):
+        events = tuple(e for e in events if e is not None)
         if events:
-            stream = torch.cuda.current_stream()
+            stream = stream if stream is not None else torch.cuda.current_stream()
             for event in events:
                 stream.wait_event(event)
+
+    def wait_packed(self, stream=None):
+        """Wait only for gather/zero stores, never for an allreduce."""
+        self._wait(self.pack_ready, stream)
+
+    def wait_values(self, stream=None):
+        """Order a values consumer after all slices' allreduces."""
+        self._wait(self.ar_done, stream)
+        return self.values
+
+    def join(self, stream=None):
+        """Drain onto the consumer stream; subsequent reuse is stream ordered."""
+        self.wait_packed(stream)
+        self.wait_values(stream)
+        if self._release is not None:
+            self._release()
+            self._release = None
         return self.values
 
 
@@ -228,13 +248,19 @@ class TorchPipelinedIndexBackend:
         if not isinstance(s, int) or isinstance(s, bool) or s < 1:
             raise ValueError(f"index_slices must be an int >= 1, got {s!r}")
         self._slices = s
-        request = getattr(args, "sga_backend_schedule", None) or _SCHEDULES[0]
+        request = args.sga_backend_schedule or "concurrent"
         if request not in _SCHEDULES:
             raise ValueError(
                 f"sga_backend_schedule must be serial|concurrent "
                 f"(got {request!r})")
         self.schedule_request = request
         self.resolved_schedule = _SCHEDULES[0]
+        join = args.sga_backend_join or "optimizer"
+        if join not in _JOINS:
+            raise ValueError(
+                f"sga_backend_join must be eager|deferred|optimizer (got {join!r})")
+        self.join_request = join
+        self.step_join = False
         self._gather_bufs: dict = {}  # bucket key -> persistent compact buffer
         # comm_group -> twin high-priority group. Keyed by the group OBJECT
         # with a strong reference held on both sides (an id() key could
@@ -249,15 +275,52 @@ class TorchPipelinedIndexBackend:
         # prepare() together with the pair; None before that.
         self._ar_streams = None
         self._side = None
+        # Events of the launches join_pending() still owes.
+        self._pending: list = []
+        self.pending_handles: dict = {}
+        self._require_supported()
+
+    def _require_supported(self) -> None:
+        """Refuse a schedule or join request its dependencies do not hold;
+        the constructor and ``validate_runtime`` share this check.
+
+        An 'auto' layout passes the schedule requirement: only config
+        validation can resolve it, and it has done so before the backend
+        is built on the production route.
+        """
+        if self.schedule_request == "concurrent" and not (
+                self._hiprio and self._slices == _CONCURRENT_SLICES
+                and self.emission == "compact" and self.layout != "bb"):
+            raise ValueError(
+                "sga_backend_schedule: concurrent is the validated-optimal "
+                "schedule only under exactly these settings: "
+                "sga_backend_high_priority_group true, "
+                "sga_backend_index_slices 2, compact emission and an er/eb "
+                "layout; got sga_backend_high_priority_group="
+                f"{self._hiprio}, sga_backend_index_slices={self._slices}, "
+                f"sga_backend_emission={self.emission!r}, "
+                f"sga_backend_layout={self.layout!r}. Use "
+                "sga_backend_schedule: serial for other settings.")
+        if ((self.join_request in ("deferred", "optimizer")
+                 and self.schedule_request != "concurrent")
+                or (self.join_request == "deferred" and backend_timer.active())):
+            raise ValueError(
+                "sga_backend_join: deferred needs sga_backend_schedule: "
+                "concurrent (deferred also needs no sga_backend_timer); got "
+                f"sga_backend_schedule={self.schedule_request!r}, "
+                f"sga_backend_timer active={backend_timer.active()}. Use "
+                "sga_backend_join: eager.")
 
     # ------------------------------------------------------------- schedule
 
     def resolve_schedule(self) -> str:
-        """Re-evaluate ``resolved_schedule`` from the backend's current
-        state and return it. ``prepare()`` does this itself; call it after
-        wiring twins or streams in by hand."""
+        """Re-evaluate ``resolved_schedule`` and ``step_join`` from the
+        backend's current state and return the schedule. ``prepare()`` does
+        this itself; call it after wiring twins or streams in by hand."""
         self.resolved_schedule = self._resolve(
             any(g in self._twins for g in self._twin_alt))
+        self.step_join = (self.join_request in ("deferred", "optimizer")
+                          and self.resolved_schedule == "concurrent")
         return self.resolved_schedule
 
     def _concurrent_configured(self) -> bool:
@@ -382,10 +445,12 @@ class TorchPipelinedIndexBackend:
                   flush=True)
 
     def validate_runtime(self, args) -> None:
-        """Config-time requirements specific to TWIN mode (invoked
-        generically by sga.runtime.build_engine via the optional
-        ``validate_runtime`` hook probe). The plain-group mode imposes
-        nothing beyond the shared v1 set."""
+        """Config-time requirements of this backend (invoked generically by
+        sga.runtime.build_engine via the optional ``validate_runtime``
+        hook probe): the schedule and join requests against their
+        dependencies in every mode, then — twin mode only — the topology
+        gates."""
+        self._require_supported()
         if not self._hiprio:
             return
 
@@ -415,27 +480,6 @@ class TorchPipelinedIndexBackend:
                  "expert_model_parallel_size == 1 (expert ranks form separate "
                  "data-parallel groups and per-rank expert bucket counts "
                  "diverge)")
-        # Resume (checkpoint tracker present) is refused on memory grounds:
-        # the twin communicators — one, or a pair under the concurrent
-        # schedule — stay resident per GPU for the life of the process, and
-        # a resume run's checkpoint-load/first-step steady state leaves
-        # less than that. Fresh runs are unaffected. The plain-group mode
-        # (high_priority_group: false) is the resume path; set
-        # SGA_ALLOW_RESUME_PIPELINED=1 to override on hardware with headroom.
-        load = getattr(args, "load", None)
-        tracker = (os.path.join(load, "latest_checkpointed_iteration.txt")
-                   if load else None)
-        if (tracker and os.path.exists(tracker)
-                and os.environ.get(_RESUME_OVERRIDE_ENV, "0") != "1"):
-            raise ValueError(
-                "torch_pipelined_index with high_priority_group: true does "
-                "not support resume runs on this memory budget (the "
-                "resident twin communicators do not fit; load dir "
-                f"{load!r} has a checkpoint tracker). Set this backend's "
-                "high_priority_group to false for resume, or set "
-                f"{_RESUME_OVERRIDE_ENV}=1 to override on hardware with "
-                "headroom.")
-
     # ------------------------------------------------------------- the sync
 
     def _gather_buf(self, key: int, k: int, dtype, device) -> torch.Tensor:
@@ -572,6 +616,43 @@ class TorchPipelinedIndexBackend:
                 bucket=key,
                 k=getattr(support, "n_selected", None))
 
+    def allreduce_sparse_deferred(self, grad_data: torch.Tensor, support,
+                                  comm_group, gradient_scaling_factor: float,
+                                  reduce_op, key: int) -> torch.Tensor:
+        """``allreduce_sparse`` with its join withheld: the values view of
+        ``launch_compact`` comes back while the allreduces are still in
+        flight, and ``join_pending()`` completes every withheld launch.
+
+        Needs the deferred join on the concurrent schedule for
+        ``comm_group``. A bucket's next launch must come after
+        ``join_pending()``. With the backend timer active the call is the
+        timed eager ``allreduce_sparse``: the timer's region must hold
+        the launch together with its join.
+        """
+        pair_ready = comm_group in self._twins and comm_group in self._twin_alt
+        schedule = self._resolve(pair_ready)
+        if not (self.step_join and schedule == "concurrent"):
+            raise ValueError(
+                "allreduce_sparse_deferred needs the deferred join on the "
+                f"concurrent schedule for this group (sga_backend_join="
+                f"{self.join_request!r}, schedule={schedule!r}, pair="
+                f"{pair_ready!r})")
+        if backend_timer.active():
+            return self.allreduce_sparse(
+                grad_data, support, comm_group, gradient_scaling_factor,
+                reduce_op, key)
+        handle = self.launch_compact(
+            grad_data, support, comm_group, gradient_scaling_factor,
+            reduce_op, key)
+        self._pending.append(handle)
+        return handle.values
+
+    def join_pending(self) -> None:
+        """Drain all launched handles onto the current consumer stream."""
+        for handle in tuple(self.pending_handles.values()):
+            handle.join()
+        self._pending.clear()
+
     def _check_int32_bucket(self, grad_data, key) -> None:
         # int32 canonical indices: refuse oversized buckets loudly instead
         # of wrapping silently.
@@ -616,6 +697,8 @@ class TorchPipelinedIndexBackend:
         (also at k == 0); the engine treats None as the writeback
         signature and keeps clip/grad_correct on the masked paths.
         """
+        if key in self.pending_handles:
+            raise RuntimeError(f"compact bucket key {key} reused before drain")
         self._check_int32_bucket(grad_data, key)
         if self._call_layout(support) == "bb":
             return self._allreduce_sparse_block(
@@ -689,9 +772,22 @@ class TorchPipelinedIndexBackend:
             raise ValueError(
                 "launch_compact rides the element path (layout er/eb); "
                 "layout bb runs the block path")
-        return self._launch_compact(
-            grad_data, support, comm_group, gradient_scaling_factor,
-            reduce_op, key, events=True)
+        if key in self.pending_handles:
+            raise RuntimeError(f"compact bucket key {key} reused before drain")
+        try:
+            handle = self._launch_compact(
+                grad_data, support, comm_group, gradient_scaling_factor,
+                reduce_op, key, events=True)
+        except BaseException:
+            # A launch can fail after enqueuing a pack or the first slice.
+            # No handle exists yet, so drain its producer streams explicitly.
+            for stream in (*tuple(self._ar_streams or ()), self._side):
+                if stream is not None:
+                    stream.synchronize()
+            raise
+        self.pending_handles[key] = handle
+        handle._release = lambda: self.pending_handles.pop(key, None)
+        return handle
 
     def _launch_compact(self, grad_data, support, comm_group,
                         gradient_scaling_factor, reduce_op, key,
@@ -729,6 +825,7 @@ class TorchPipelinedIndexBackend:
         disjoint memory from the in-flight allreduce on buf[:lo]."""
         stream = (torch.cuda.current_stream()
                   if events and grad_data.is_cuda else None)
+        packs = [None] * len(bounds)
         ar_done = [None] * len(bounds)
         prev = None  # (work, slice)
         for p, (lo, hi) in enumerate(bounds):
@@ -736,6 +833,7 @@ class TorchPipelinedIndexBackend:
                 continue
             sel = gather_buf[lo:hi]
             pack_selected(grad_data, indices[lo:hi], sel, factor)
+            packs[p] = _record(stream)
             if prev is not None:
                 prev[0].wait()
                 ar_done[prev[1]] = _record(stream)
@@ -745,7 +843,8 @@ class TorchPipelinedIndexBackend:
             prev[0].wait()
             ar_done[prev[1]] = _record(stream)
         return CompactLaunch(gather_buf[:k], bounds, tuple(ar_done),
-                             _record(stream), support)
+                             None, support, pack_ready=tuple(packs),
+                             refs=(grad_data, indices, gather_buf))
 
     def _launch_concurrent(self, grad_data, indices, gather_buf, k,
                            factor, reduce_op, comm_group,
@@ -784,4 +883,5 @@ class TorchPipelinedIndexBackend:
                 work.wait()
                 ar_done[p] = _record(stream)
         return CompactLaunch(gather_buf[:k], bounds, tuple(ar_done),
-                             _record(side), support)
+                             packs[1], support, pack_ready=tuple(packs),
+                             refs=(grad_data, indices, gather_buf))

@@ -1,22 +1,13 @@
 # Copyright (c) 2026, SGA framework contributors.
-"""CPU tests for the compact sync's schedule resolution and aligned ranges.
+"""CPU tests for compact schedule resolution and aligned ranges.
 
-- ``schedule_request`` / ``resolved_schedule``: which backend state
-  selects ``concurrent`` and which falls back to ``serial``;
-- ``launch_compact`` without a device: the serial launch, the empty
-  launch, the refusals, and equality with ``allreduce_sparse``;
-- ``build_aligned_ranges`` / ``validate_aligned_ranges``: cut placement,
-  coverage, slice dependencies and the refusal cases.
-
-The concurrent launch itself needs CUDA streams and live twins; the
-2-rank dist suite covers it.
-
-Run: python -m pytest tests/test_backend_schedule.py
+The concurrent launch requires CUDA streams and live process groups.
 """
 
 import dataclasses
 import os
 import sys
+import tempfile
 from types import SimpleNamespace
 
 import pytest
@@ -24,12 +15,14 @@ import torch
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from sga import backend_timer
 from sga.backends.aligned_ranges import (RANGE_BLOCK, AlignedRange,
                                          build_aligned_ranges,
                                          validate_aligned_ranges)
 from sga.backends.torch_pipelined_index import TorchPipelinedIndexBackend
 from sga.config import set_args
-from sga.config.validation import sga_defaults
+from sga.config.validation import sga_defaults, validate_sga_args
+from sga.plugins.optimizer import adamw
 from sga.support import BucketSupport
 
 SUM = torch.distributed.ReduceOp.SUM
@@ -37,7 +30,8 @@ SUM = torch.distributed.ReduceOp.SUM
 
 def _seed(**over):
     """Seed the sga singleton with the declared defaults plus ``over``."""
-    set_args(SimpleNamespace(**{**sga_defaults(), **over}))
+    set_args(SimpleNamespace(**{**sga_defaults(),
+        "sga_backend_schedule": "serial", "sga_backend_join": "eager", **over}))
 
 
 def _twin_backend(**over):
@@ -88,15 +82,16 @@ def _support(coords, n):
 
 # ------------------------------------------------------------ schedule
 
-def test_schedule_defaults_to_serial_and_reads_the_request():
-    _seed()
+def test_schedule_defaults_to_concurrent_and_reads_the_request():
+    set_args(SimpleNamespace(**sga_defaults()))
     backend = TorchPipelinedIndexBackend()
-    assert backend.schedule_request == "serial"
+    assert backend.schedule_request == "concurrent"
     assert backend.resolved_schedule == "serial"
     _seed(sga_backend_schedule=None)
-    assert TorchPipelinedIndexBackend().schedule_request == "serial"
-    # the request alone does not select the schedule
-    _seed(sga_backend_schedule="concurrent")
+    assert TorchPipelinedIndexBackend().schedule_request == "concurrent"
+    # the request alone does not select the schedule: nothing is prepared
+    _seed(sga_backend_high_priority_group=True, sga_backend_layout="er",
+          sga_backend_schedule="concurrent")
     backend = TorchPipelinedIndexBackend()
     assert backend.schedule_request == "concurrent"
     assert backend.resolve_schedule() == "serial"
@@ -129,21 +124,23 @@ def test_schedule_concurrent_needs_the_config_prerequisites():
 
     assert resolved() == "serial"                          # not requested
     assert resolved(sga_backend_schedule="concurrent") == "concurrent"
-    for emission in ("compact", "writeback"):
-        assert resolved(sga_backend_schedule="concurrent",
-                        sga_backend_emission=emission) == (
-            "concurrent" if emission == "compact" else "serial")
     assert resolved(sga_backend_schedule="concurrent",
                     sga_backend_emission="auto") == "concurrent"
     for layout in ("er", "eb"):
         assert resolved(sga_backend_schedule="concurrent",
                         sga_backend_layout=layout) == "concurrent"
-    for layout in ("bb", "auto"):
-        assert resolved(sga_backend_schedule="concurrent",
-                        sga_backend_layout=layout) == "serial"
-    for slices in (1, 3, 4):
-        assert resolved(sga_backend_schedule="concurrent",
-                        sga_backend_index_slices=slices) == "serial"
+    # a prerequisite lost after construction is read at the next evaluation
+    backend = _twin_backend(sga_backend_schedule="concurrent",
+                            sga_backend_layout="er")
+    assert _arm(backend, group=group)
+    assert backend.resolve_schedule() == "concurrent"
+    for attr, value in (("emission", "writeback"), ("layout", "bb"),
+                        ("layout", "auto"), ("_slices", 3)):
+        kept = getattr(backend, attr)
+        setattr(backend, attr, value)
+        assert backend.resolve_schedule() == "serial", attr
+        setattr(backend, attr, kept)
+    assert backend.resolve_schedule() == "concurrent"
 
 
 def test_schedule_concurrent_needs_pair_and_streams():
@@ -167,6 +164,218 @@ def test_schedule_concurrent_needs_pair_and_streams():
     del backend._twin_alt[group]
     assert backend.resolve_schedule() == "serial"
     assert backend.resolved_schedule == "serial"
+
+
+def test_step_join_needs_the_deferred_request_and_the_concurrent_schedule():
+    group = object()
+
+    def resolved(**over):
+        backend = _twin_backend(**{"sga_backend_layout": "er", **over})
+        _arm(backend, group=group)
+        assert backend.step_join is False              # not re-evaluated yet
+        backend.resolve_schedule()
+        return backend.resolved_schedule, backend.step_join
+
+    # the schedule comes first: without it no join is deferred
+    assert resolved() == ("serial", False)
+    assert resolved(sga_backend_schedule="concurrent") == ("concurrent", False)
+    assert resolved(sga_backend_schedule="concurrent",
+                    sga_backend_join="eager") == ("concurrent", False)
+    assert resolved(sga_backend_schedule="concurrent",
+                    sga_backend_join="deferred") == ("concurrent", True)
+    # a prerequisite lost after construction drops the join with the schedule
+    backend = _twin_backend(sga_backend_schedule="concurrent",
+                            sga_backend_layout="er",
+                            sga_backend_join="deferred")
+    assert _arm(backend, group=group)
+    assert (backend.resolve_schedule(), backend.step_join) == \
+        ("concurrent", True)
+    for attr, value in (("emission", "writeback"), ("_slices", 3),
+                        ("layout", "bb")):
+        kept = getattr(backend, attr)
+        setattr(backend, attr, value)
+        assert (backend.resolve_schedule(), backend.step_join) == \
+            ("serial", False), attr
+        setattr(backend, attr, kept)
+    assert (backend.resolve_schedule(), backend.step_join) == \
+        ("concurrent", True)
+    # with the pair gone the join goes with the schedule
+    backend._twin_alt.clear()
+    assert backend.resolve_schedule() == "serial"
+    assert backend.step_join is False
+
+    # nothing prepared: the request alone selects neither
+    _seed(sga_backend_high_priority_group=True, sga_backend_layout="er",
+          sga_backend_schedule="concurrent", sga_backend_join="deferred")
+    backend = TorchPipelinedIndexBackend()
+    assert backend.join_request == "deferred"
+    assert backend.resolve_schedule() == "serial"
+    assert backend.step_join is False
+    _seed(sga_backend_join=None, sga_backend_schedule="concurrent")
+    assert TorchPipelinedIndexBackend().join_request == "optimizer"
+    _seed(sga_backend_join="bogus")
+    with pytest.raises(ValueError, match="eager.deferred.*'bogus'"):
+        TorchPipelinedIndexBackend()
+
+
+def test_allreduce_sparse_deferred_refused_without_the_join():
+    torch.manual_seed(4)
+    support = BucketSupport((torch.rand(4096) < 0.3).to(torch.uint8))
+    grad = torch.randn(4096)
+    # concurrent and deferred, but the call's group holds no pair
+    backend = _twin_backend(sga_backend_schedule="concurrent",
+                            sga_backend_layout="er",
+                            sga_backend_join="deferred")
+    prepared = _arm(backend)
+    assert backend.resolve_schedule() == "concurrent"
+    assert backend.step_join is True
+    with pytest.raises(ValueError, match="deferred join"):
+        backend.allreduce_sparse_deferred(grad, support, None, 1.0, SUM, key=0)
+    # eager join: refused even on the prepared group
+    eager = _twin_backend(sga_backend_schedule="concurrent",
+                          sga_backend_layout="er", sga_backend_join="eager")
+    assert _arm(eager) and eager.resolve_schedule() == "concurrent"
+    with pytest.raises(ValueError, match="deferred join"):
+        eager.allreduce_sparse_deferred(grad, support, prepared, 1.0, SUM,
+                                        key=0)
+    assert backend._pending == [] and eager._pending == []
+    # accepted on the prepared group: without a device the launch records
+    # no event, so nothing is withheld and the values are final
+    active = support.mask_u8 > 0
+    with _ReplicaWorld(world=2):
+        g = grad.clone()
+        out = backend.allreduce_sparse_deferred(g, support, prepared, 0.125,
+                                                SUM, key=0)
+    assert len(backend.pending_handles) == 1
+    assert torch.equal(out, grad[active] * 2 * 0.125)
+    assert torch.equal(g[active], torch.zeros_like(g[active]))
+    assert torch.equal(g[~active], grad[~active])
+    # nothing pending: the join is a no-op and needs no device
+    backend.join_pending()
+    backend.join_pending()
+
+
+# ------------------------------------------ requests and their dependencies
+
+_CONCURRENT = {"sga_backend_high_priority_group": True,
+               "sga_backend_schedule": "concurrent"}
+_DEFERRED = {**_CONCURRENT, "sga_backend_join": "deferred"}
+
+
+def _namespace(**over):
+    """Declared defaults plus ``over``, enabled on torch_pipelined_index,
+    with the topology keys validate_runtime reads."""
+    return SimpleNamespace(**{
+        **sga_defaults(), "sga_enabled": True, "sga_score": "update",
+        "sga_selection_method": "histogram",
+        "sga_selection_histogram_mode": "balanced",
+        "sga_selection_ratio_percent": 10.0,
+        "sga_backend": "torch_pipelined_index", "train_iters": 1000,
+        "pipeline_model_parallel_size": 1, "tensor_model_parallel_size": 1,
+        "context_parallel_size": 1, "expert_model_parallel_size": 1,
+        **over})
+
+
+def _validated(**over):
+    """``_namespace`` after the real config pass (layout 'auto' resolves)."""
+    ns = _namespace(**over)
+    validate_sga_args(ns)
+    return ns
+
+
+def _refused_both_ways(ns, needles):
+    """The constructor belt and ``validate_runtime`` refuse the
+    configuration ``ns`` carries, with one message; return it."""
+    with pytest.raises(ValueError) as belt:
+        set_args(ns)
+        TorchPipelinedIndexBackend()
+    mute = pytest.MonkeyPatch()
+    mute.setattr(TorchPipelinedIndexBackend, "_require_supported",
+                 lambda self: None)
+    try:
+        set_args(ns)
+        backend = TorchPipelinedIndexBackend()        # built without the belt
+    finally:
+        mute.undo()
+    with pytest.raises(ValueError) as hook:
+        backend.validate_runtime(ns)
+    assert str(hook.value) == str(belt.value)
+    for needle in needles:
+        assert needle in str(belt.value), needle
+    return str(belt.value)
+
+
+def test_concurrent_schedule_refused_without_its_dependencies():
+    """``concurrent`` is the validated-optimal schedule only with the
+    high-priority group, two slices, compact emission and an er/eb layout:
+    each missing dependency refuses at construction and again in
+    validate_runtime — plain mode included — naming the dependency, what
+    was got, and sga_backend_schedule: serial."""
+    ns = _validated(**_CONCURRENT)
+    set_args(ns)
+    TorchPipelinedIndexBackend().validate_runtime(ns)       # accepted
+    for over, got in (
+            ({"sga_backend_high_priority_group": False},
+             "sga_backend_high_priority_group=False"),
+            ({"sga_backend_index_slices": 3}, "sga_backend_index_slices=3"),
+            ({"sga_backend_emission": "writeback"},
+             "sga_backend_emission='writeback'")):
+        message = _refused_both_ways(_validated(**{**_CONCURRENT, **over}),
+                                     ["validated-optimal schedule only "
+                                      "under exactly these settings", got,
+                                      "sga_backend_schedule: serial"])
+        assert message.index("only under exactly these settings") < \
+            message.index(got) < message.index("sga_backend_schedule: serial")
+    # the block layout never reaches the backend with compact emission
+    # through validation: its refusal is the direct-construction belt
+    _refused_both_ways(_namespace(**_CONCURRENT, sga_backend_layout="bb"),
+                       ["sga_backend_layout='bb'",
+                        "sga_backend_schedule: serial"])
+    # plain transport with the serial request imposes nothing more
+    ns = _validated(sga_backend_schedule="serial", sga_backend_join="eager")
+    set_args(ns)
+    TorchPipelinedIndexBackend().validate_runtime(ns)
+
+
+def test_deferred_join_refused_without_its_dependencies():
+    """``deferred`` needs the concurrent schedule and no backend timer;
+    a timer configured after construction is caught by validate_runtime."""
+    ns = _validated(**_DEFERRED)
+    set_args(ns)
+    TorchPipelinedIndexBackend().validate_runtime(ns)       # accepted
+    _refused_both_ways(_validated(**{**_DEFERRED,
+                                     "sga_backend_schedule": "serial"}),
+                       ["needs sga_backend_schedule: concurrent",
+                        "sga_backend_schedule='serial'",
+                        "sga_backend_join: eager"])
+    set_args(ns)
+    backend = TorchPipelinedIndexBackend()                  # belt: no timer yet
+    with tempfile.TemporaryDirectory() as td:
+        backend_timer.configure(td, rank=0)
+        try:
+            with pytest.raises(ValueError, match="no sga_backend_timer") as e:
+                backend.validate_runtime(ns)
+            assert "sga_backend_timer active=True" in str(e.value)
+            with pytest.raises(ValueError, match="no sga_backend_timer"):
+                TorchPipelinedIndexBackend()
+        finally:
+            backend_timer.reset()
+    backend.validate_runtime(ns)                            # timer off again
+
+
+def test_validated_optimum_configuration_is_accepted():
+    """The validated-optimal configuration through the real config pass:
+    concurrent rides the high-priority twin transport with two slices,
+    compact emission and the resolved er layout."""
+    ns = _validated(**_CONCURRENT)
+    assert (ns.sga_backend_layout, ns.sga_backend_index_slices,
+            ns.sga_backend_join) == ("er", 2, "optimizer")
+    set_args(ns)
+    backend = TorchPipelinedIndexBackend()
+    backend.validate_runtime(ns)
+    assert backend.schedule_request == "concurrent"
+    assert backend.resolved_schedule == "serial"            # nothing prepared
+    assert backend.step_join is False
 
 
 # ------------------------------------------------------- launch_compact
@@ -255,6 +464,9 @@ def test_launch_compact_refuses_writeback_and_block_transport():
 
 # ---------------------------------------------------- aligned ranges
 
+def test_range_block_is_the_compact_optimizer_block():
+    assert RANGE_BLOCK == adamw._BLOCK_SIZE
+
 def test_aligned_ranges_cut_before_each_slice_and_depend_on_neighbors():
     n = 10000
     support = _support([5, 2500, 4095, 8200, 9500, 9999], n)
@@ -293,7 +505,6 @@ def test_aligned_ranges_cover_the_bucket_for_random_supports():
             assert (r.lo, r.hi) == bounds[i]
             assert r.dense_lo % RANGE_BLOCK == 0 and r.dense_lo < r.dense_hi
             assert r.wait_slices == ((0,) if i == 0 else (i - 1, i))
-            # every range is adjacent: the previous one ends where it starts
             assert i == 0 or ranges[i - 1].dense_hi == r.dense_lo
             if i:
                 first = int(idx[bounds[i][0]])

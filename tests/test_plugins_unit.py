@@ -859,8 +859,16 @@ def test_backend_emission_param_resolution():
     config-layer rule catches real runs earlier)."""
     _seed()
     assert TorchPipelinedIndexBackend().emission == "compact"
-    _seed(sga_backend_emission="writeback")
+    _seed(sga_backend_emission="writeback",
+          sga_backend_schedule="serial", sga_backend_join="eager")
     assert TorchPipelinedIndexBackend().emission == "writeback"
+    _seed(sga_backend_emission="writeback",
+          sga_backend_schedule="concurrent", sga_backend_join="optimizer")
+    try:
+        TorchPipelinedIndexBackend()
+        raise AssertionError("concurrent writeback accepted")
+    except ValueError as e:
+        assert "compact emission" in str(e), e
     _seed(sga_backend_emission="compact")
     assert TorchPipelinedIndexBackend().emission == "compact"
     _seed()
