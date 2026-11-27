@@ -6,6 +6,7 @@ window, dtypes, candidate cycles, model layout, and allowed output root.
 """
 
 import hashlib
+import itertools
 import json
 import math
 import os
@@ -14,14 +15,13 @@ import tempfile
 import time
 
 import torch
+import torch.distributed as dist
 
 import sga.replay as R
 
 
 EXPORT_SCHEMA = "sga-replay-endpoint-v1"
 RESULT_SCHEMA = "sga-replay-endpoint-result-v1"
-_ALLOWED_SCORES = {"abs_m", "abs_g", "update", "coi"}
-_ALLOWED_RATIOS = {20.0, 30.0, 40.0}
 _ARM_RE = re.compile(r"[A-Za-z0-9_.=-]+")
 
 
@@ -89,18 +89,29 @@ def make_export_request(export_dir, *, cfg, ctx, window_steps, eff_horizons):
     norm_dtype = "fp32" if cfg["norm_fp32"] else "fp64"
     if norm_dtype != spec.get("norm_dtype", "fp32"):
         problems.append(f"norm dtype does not match spec: {norm_dtype}")
-    if cfg["optimizers"] != ["adamw"]:
-        problems.append(f"optimizers must be ['adamw'], got {cfg['optimizers']}")
-    if cfg["folds"] != [False]:
-        problems.append(f"fold must be off, got {cfg['folds']}")
-    if cfg["dual_lrs"] != ["1"]:
-        problems.append(f"dual-lr must be ['1'], got {cfg['dual_lrs']}")
     if (not cfg["score_names"]
-            or not set(cfg["score_names"]).issubset(_ALLOWED_SCORES)):
+            or not set(cfg["score_names"]).issubset(R.all_score_names())):
         problems.append(f"unsupported score set {cfg['score_names']}")
-    if (not cfg["ratios"]
-            or not set(float(r) for r in cfg["ratios"]).issubset(_ALLOWED_RATIOS)):
-        problems.append(f"unsupported ratio set {cfg['ratios']}")
+    if (not cfg["ratios"] or any(
+            not math.isfinite(float(r)) or not 0 < float(r) <= 100
+            for r in cfg["ratios"])):
+        problems.append(f"ratios must be finite and in (0,100]: {cfg['ratios']}")
+    try:
+        R.parse_optimizer_set(",".join(cfg["optimizers"]))
+        if not cfg["folds"] or any(type(f) is not bool for f in cfg["folds"]):
+            raise ValueError("folds must be a non-empty boolean list")
+        R.parse_dual_lr_set(",".join(cfg["dual_lrs"]), cfg["cycle_lens"])
+    except ValueError as exc:
+        problems.append(str(exc))
+    # Omitted allowlists impose no extra experiment-specific restrictions.
+    for key in ("score_names", "ratios", "optimizers", "folds", "dual_lrs"):
+        if key not in spec:
+            continue
+        allowed = spec[key]
+        if not isinstance(allowed, list) or not allowed:
+            problems.append(f"spec {key} must be a non-empty allowlist")
+        elif any(value not in allowed for value in cfg[key]):
+            problems.append(f"{key} {cfg[key]} is not covered by spec {allowed}")
     allowed_cycles = {int(cycle) for cycle in spec.get("cycle_lens", [])}
     if (not allowed_cycles or not cfg["cycle_lens"]
             or not set(cfg["cycle_lens"]).issubset(allowed_cycles)):
@@ -147,6 +158,17 @@ def make_export_request(export_dir, *, cfg, ctx, window_steps, eff_horizons):
                 f"export root {root} is outside allowed output root {allowed_root}")
     if os.path.lexists(root) and not os.path.isdir(root):
         problems.append(f"endpoint export root is not a directory: {root}")
+    if not problems:
+        arms = set()
+        for config in itertools.product(
+                cfg["score_names"], cfg["ratios"], cfg["cycle_lens"],
+                cfg["optimizers"], cfg["folds"], cfg["dual_lrs"]):
+            arm = endpoint_arm(config)
+            if arm in arms:
+                problems.append(f"endpoint arm collision: {arm}")
+            arms.add(arm)
+            if os.path.lexists(os.path.join(root, arm)):
+                problems.append(f"destination already exists: {os.path.join(root, arm)}")
     if problems:
         raise ValueError("endpoint export request rejected: " + "; ".join(problems))
 
@@ -181,11 +203,14 @@ def make_export_request(export_dir, *, cfg, ctx, window_steps, eff_horizons):
 
 
 def endpoint_arm(config):
-    """Map one default-axis replay config to its stable candidate directory."""
+    """Keep legacy default names; encode nondefault axes without ambiguity."""
     score, ratio, cycle, optimizer, fold, dual_lr = config
-    if optimizer != "adamw" or fold or str(dual_lr) != "1":
-        raise ValueError(f"unsupported endpoint arm axes: {config!r}")
     arm = f"{score}_r{float(ratio):g}_T{cycle}"
+    if optimizer != "adamw" or fold or str(dual_lr) != "1":
+        # Hex preserves token spelling (including '/' and exponent signs)
+        # without path separators or collisions between distinct tokens.
+        token = str(dual_lr).encode("utf-8").hex()
+        arm += f"_opt={optimizer}_fold={int(fold)}_dlhex={token}"
     if _ARM_RE.fullmatch(arm) is None:
         raise ValueError(f"unsafe endpoint arm name: {arm!r}")
     return arm
@@ -238,6 +263,8 @@ def _validate_saved_state(path, names, catalog, trace_step):
             raise ValueError(f"serialized endpoint {name} is not fp32")
         if tuple(tensor.shape) != tuple(catalog[name]["shape"]):
             raise ValueError(f"serialized endpoint {name} shape mismatch")
+        if not bool(torch.isfinite(tensor).all().item()):
+            raise ValueError(f"serialized endpoint {name} has non-finite fp32 values")
 
 
 def _publish_endpoint(root, arm, state, result, names, catalog, trace_step):
@@ -318,7 +345,7 @@ def _config_record(config, cfg, window_len, distortion):
         "optimizer": optimizer,
         "fold": bool(fold),
         "dual_lr": str(dual_lr),
-        "dual_lr_scale": float(dual_lr),
+        "dual_lr_scale": R.resolve_dual_lr_token(dual_lr, cycle),
         "t0": int(cfg["t0"]),
         "window": int(window_len),
         "horizons": list(cfg["horizons"]),
@@ -334,6 +361,104 @@ def _config_record(config, cfg, window_len, distortion):
     }
 
 
+def _collective_local(comms, phase, callback):
+    """Coordinate catchable local errors before any rank enters the next phase."""
+    error = None
+    result = None
+    try:
+        result = callback()
+    except BaseException as exc:
+        error = exc
+    if not comms.vote_unanimous(error is None):
+        if error is not None:
+            raise error
+        raise RuntimeError(f"endpoint export {phase} failed on another rank")
+    return result
+
+
+def _gather_weights(comms, local):
+    """Gather CPU payloads with allocation votes between collectives.
+
+    Transport errors still belong to the launcher's process-group teardown;
+    votes cover local preparation/allocation failures, not dead processes.
+    """
+    if not comms.distributed:
+        return [local]
+
+    def sizes():
+        n = torch.tensor([local.numel()], dtype=torch.int64)
+        ns = [torch.zeros(1, dtype=torch.int64) for _ in range(comms.world)]
+        return n, ns
+
+    n, ns = _collective_local(comms, "gather size allocation", sizes)
+    dist.all_gather(ns, n)
+
+    def buffers():
+        size = max(int(value.item()) for value in ns)
+        buffer = torch.zeros(size, dtype=local.dtype)
+        buffer[:local.numel()] = local
+        parts = [torch.zeros(size, dtype=local.dtype) for _ in range(comms.world)]
+        return buffer, parts
+
+    buffer, parts = _collective_local(comms, "gather buffer allocation", buffers)
+    dist.all_gather(parts, buffer)
+    return _collective_local(
+        comms, "gather unpadding",
+        lambda: [part[:int(size.item())] for part, size in zip(parts, ns)])
+
+
+def _local_weights(config, states, sp, names, catalog, offsets, root,
+                   rank0, replay_dtype):
+    arm = endpoint_arm(config)
+    if rank0 and os.path.lexists(os.path.join(root, arm)):
+        raise ValueError(f"destination already exists: {os.path.join(root, arm)}")
+    entries = {entry["name"]: entry for entry in sp.entries}
+    state = states.get(config)
+    if not isinstance(state, dict) or set(state) != set(entries):
+        raise ValueError("local canonical state key coverage mismatch")
+    weights = {}
+    for name in names:
+        begin = max(offsets[name], sp.lo)
+        end = min(offsets[name] + _numel(catalog[name]["shape"]), sp.hi)
+        expected_n = max(0, end - begin)
+        entry = entries.get(name)
+        if not expected_n:
+            if entry is not None:
+                raise ValueError(f"unexpected out-of-shard state for {name}")
+            continue
+        if (entry is None or int(entry["p_off"]) != begin - offsets[name]
+                or int(entry["n"]) != expected_n):
+            raise ValueError(f"shard layout mismatch for {name}")
+        tensor = state[name].get("ws")
+        if (not torch.is_tensor(tensor) or tensor.dtype != replay_dtype
+                or tensor.numel() != expected_n):
+            raise ValueError(f"dtype/numel mismatch for {name}; expected {replay_dtype}")
+        tensor = tensor.reshape(-1)
+        if not bool(torch.isfinite(tensor).all().item()):
+            raise ValueError(f"non-finite ws for {name}")
+        weights[name] = tensor
+    return arm, weights
+
+
+def _assemble_parameter(parts, name, catalog, offsets, bounds, dtype, rank0):
+    for rank, part in enumerate(parts):
+        lo, hi = bounds[rank]
+        begin = max(offsets[name], lo)
+        end = min(offsets[name] + _numel(catalog[name]["shape"]), hi)
+        expected_n = max(0, end - begin)
+        if part.numel() != expected_n or part.dtype != dtype:
+            raise ValueError(f"gathered shard {rank} layout mismatch for {name}")
+    if not rank0:
+        return None
+    whole = parts[0] if len(parts) == 1 else torch.cat(parts)
+    if whole.numel() != _numel(catalog[name]["shape"]):
+        raise ValueError(f"incomplete gathered parameter {name}")
+    value = whole.float().reshape(catalog[name]["shape"])
+    if not bool(torch.isfinite(value).all().item()):
+        raise ValueError(f"non-finite fp32 endpoint for {name}")
+    return value
+
+
 def export_group_endpoints(group, states, *, sp, names, catalog, bounds,
                            comms, cfg, window_len, num_at, den_at,
                            branch_meta):
@@ -343,101 +468,51 @@ def export_group_endpoints(group, states, *, sp, names, catalog, bounds,
     sole writer; a final unanimous vote propagates publication failure before
     any rank releases its states or advances to another config group.
     """
-    request = cfg["export"]
-    root = request["root"]
-    trace_step = int(request["trace_step"])
-    horizon = int(request.get("horizon", window_len))
-    if horizon != window_len:
-        raise ValueError(
-            f"endpoint export requires the final horizon {window_len}, "
-            f"got {horizon}")
-    rank0 = comms.global_rank == 0
-    replay_torch_dtype = (
-        torch.float64 if cfg.get("replay_dtype", "fp32") == "fp64"
-        else torch.float32)
-    offsets = {}
-    total = 0
-    for name in names:
-        offsets[name] = total
-        total += _numel(catalog[name]["shape"])
-    local_entries = {entry["name"]: entry for entry in sp.entries}
+    def prepare_layout():
+        request = cfg["export"]
+        horizon = int(request.get("horizon", window_len))
+        if horizon != window_len:
+            raise ValueError(
+                f"endpoint export requires the final horizon {window_len}, "
+                f"got {horizon}")
+        dtype = R.resolve_replay_dtype(cfg.get("replay_dtype", "fp32"))
+        offsets = {}
+        total = 0
+        for name in names:
+            offsets[name] = total
+            total += _numel(catalog[name]["shape"])
+        return request, int(request["trace_step"]), horizon, dtype, offsets, total
 
+    request, trace_step, horizon, replay_torch_dtype, offsets, total = (
+        _collective_local(comms, "layout validation", prepare_layout))
+    root = request["root"]
+    rank0 = comms.global_rank == 0
     for config in group:
         preflight_started = time.perf_counter()
-        arm = endpoint_arm(config)
-        arm_dir = os.path.join(root, arm)
-        local_problems = []
-        if rank0 and os.path.lexists(arm_dir):
-            local_problems.append(f"destination already exists: {arm_dir}")
-        state_for_config = states.get(config)
-        if not isinstance(state_for_config, dict):
-            local_problems.append("missing config state")
-            state_for_config = {}
-        if set(state_for_config) != set(local_entries):
-            local_problems.append("local canonical state key coverage mismatch")
-
-        local_weights = {}
-        expected_local = {}
-        for name in names:
-            shape = tuple(int(dim) for dim in catalog[name]["shape"])
-            nelt = _numel(shape)
-            begin = max(offsets[name], sp.lo)
-            end = min(offsets[name] + nelt, sp.hi)
-            expected_n = max(0, end - begin)
-            entry = local_entries.get(name)
-            if expected_n:
-                expected_p_off = begin - offsets[name]
-                expected_local[name] = expected_n
-                if (entry is None or int(entry["p_off"]) != expected_p_off
-                        or int(entry["n"]) != expected_n):
-                    local_problems.append(f"shard layout mismatch for {name}")
-                    continue
-                tensor = state_for_config.get(name, {}).get("ws")
-                if not torch.is_tensor(tensor):
-                    local_problems.append(f"missing ws for {name}")
-                    continue
-                if tensor.dtype not in (torch.float32, torch.float64) \
-                        or tensor.numel() != expected_n:
-                    local_problems.append(f"dtype/numel mismatch for {name}")
-                    continue
-                tensor = tensor.reshape(-1)
-                if not bool(torch.isfinite(tensor).all().item()):
-                    local_problems.append(f"non-finite ws for {name}")
-                    continue
-                local_weights[name] = tensor
-            else:
-                expected_local[name] = 0
-                if entry is not None:
-                    local_problems.append(f"unexpected out-of-shard state for {name}")
-
-        if not comms.vote_unanimous(not local_problems):
-            detail = "; ".join(local_problems) or "another shard rejected export"
-            raise ValueError(f"endpoint export preflight failed for {arm}: {detail}")
+        arm, local_weights = _collective_local(
+            comms, "preflight",
+            lambda: _local_weights(config, states, sp, names, catalog, offsets,
+                                   root, rank0, replay_torch_dtype))
         preflight_s = time.perf_counter() - preflight_started
 
         gather_started = time.perf_counter()
         weights = {}
         for name in names:
-            local = local_weights.get(name)
-            if local is None:
-                local = torch.empty(0, dtype=replay_torch_dtype)
-            else:
-                local = local.detach().cpu()
-            parts = comms.all_gather_pad(local)
-            for rank, part in enumerate(parts):
-                lo, hi = bounds[rank]
-                begin = max(offsets[name], lo)
-                end = min(offsets[name] + _numel(catalog[name]["shape"]), hi)
-                expected_n = max(0, end - begin)
-                if part.numel() != expected_n or part.dtype != replay_torch_dtype:
-                    raise ValueError(
-                        f"gathered shard {rank} layout mismatch for {name}: "
-                        f"{part.numel()} != {expected_n}")
-            if rank0:
-                whole = parts[0] if len(parts) == 1 else torch.cat(parts)
-                if whole.numel() != _numel(catalog[name]["shape"]):
-                    raise ValueError(f"incomplete gathered parameter {name}")
-                weights[name] = whole.float().reshape(catalog[name]["shape"])
+            def prepare_local():
+                local = local_weights.get(name)
+                return (torch.empty(0, dtype=replay_torch_dtype) if local is None
+                        else local.detach().cpu())
+
+            local = _collective_local(comms, f"CPU transfer for {name}", prepare_local)
+            parts = _gather_weights(comms, local)
+            def assemble():
+                value = _assemble_parameter(parts, name, catalog, offsets, bounds,
+                                            replay_torch_dtype, rank0)
+                if rank0:
+                    weights[name] = value
+
+            _collective_local(comms, f"assembly for {name}", assemble)
+            del parts, local
         gather_s = time.perf_counter() - gather_started
 
         publish_error = None

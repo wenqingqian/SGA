@@ -1,17 +1,21 @@
 #!/usr/bin/env python3
 """CPU tests for optional fused-replay sparse endpoint export."""
 
+import datetime
 import hashlib
 import io
+import itertools
 import json
 import os
 import sys
+import time
 from contextlib import redirect_stdout
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 import torch
+import torch.distributed as dist
 import torch.multiprocessing as mp
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -20,6 +24,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from sga import replay as soa
 from sga import replay_export
 from sga import replay_fused
+from sga.plugins import scores
 from sga.replay_fused import Comms
 from test_replay_cycle import BASE_META, reference_cycle
 
@@ -456,3 +461,164 @@ def test_production_gate_and_environment_switch_fail_closed(
             "--window", str(WINDOW), "--horizons", str(WINDOW),
             "--export-endpoints", str(tmp_path / "allowed" / "endpoints"),
         ])
+
+
+def test_generic_axes_preserve_old_spec_and_match_reference(tmp_path, monkeypatch):
+    fixture = _make_trace(tmp_path)
+    monkeypatch.setenv("SGA_REPLAY_EXPORT_SPEC", str(_write_spec(tmp_path)))
+    monkeypatch.delenv("SGA_REPLAY_EXPORT_DIR", raising=False)
+    export = tmp_path / "endpoints"
+    _run(_args(tmp_path, tmp_path / "cache", ratios="25") + [
+        "--optimizer", "adamw,adams", "--fold", "off,on",
+        "--dual-lr", "1,T/4", "--export-endpoints", str(export)])
+    configs = list(itertools.product(
+        ["abs_g"], [25.0], [2], ["adamw", "adams"], [False, True], ["1", "T/4"]))
+    arms = [replay_export.endpoint_arm(config) for config in configs]
+    assert len(set(arms)) == len(configs)
+    assert "abs_g_r25_T2" in arms
+    for config, arm in zip(configs, arms):
+        state = torch.load(export / arm / "trace" / "step_000906_state.pt",
+                           weights_only=False)
+        assert state["config"]["dual_lr"] == config[5]
+        scale = soa.resolve_dual_lr_token(config[5], config[2])
+        assert state["config"]["dual_lr_scale"] == scale
+        _, sparse = reference_cycle(
+            fixture["w0"], fixture["m0"], fixture["v0"], fixture["logged"],
+            fixture["grad_norms"], fixture["lrs"], fixture["clip"], T0,
+            "abs_g", 2, 2, branch_grad=fixture["g0"], optimizer=config[3],
+            fold=config[4], dual_lr=scale)
+        actual = torch.cat([state["payload"]["w"][name].reshape(-1) for name in NAMES])
+        torch.testing.assert_close(actual, sparse[-1], rtol=2e-6, atol=1e-7)
+
+
+def test_registry_score_is_exportable(tmp_path, monkeypatch):
+    _make_trace(tmp_path)
+    monkeypatch.setitem(scores._SCORES, "custom_score", scores.get_score_spec("abs_g"))
+    monkeypatch.setenv("SGA_REPLAY_EXPORT_SPEC", str(_write_spec(tmp_path)))
+    monkeypatch.delenv("SGA_REPLAY_EXPORT_DIR", raising=False)
+    export = tmp_path / "endpoints"
+    _run(_args(tmp_path, tmp_path / "cache", ratios="60") + [
+        "--score-names", "custom_score", "--export-endpoints", str(export)])
+    assert (export / "custom_score_r60_T2" / "DONE").is_file()
+
+
+@pytest.mark.parametrize("key,value", [
+    ("score_names", ["abs_m"]), ("ratios", [30.0]),
+    ("optimizers", ["adams"]), ("folds", [True]), ("dual_lrs", ["T"]),
+    ("ratios", []), ("folds", "off"),
+])
+def test_optional_axis_allowlists_reject_before_cache(tmp_path, monkeypatch, key, value):
+    _make_trace(tmp_path)
+    monkeypatch.setenv("SGA_REPLAY_EXPORT_SPEC", str(_write_spec(tmp_path, **{key: value})))
+    monkeypatch.delenv("SGA_REPLAY_EXPORT_DIR", raising=False)
+    cache = tmp_path / "cache"
+    with pytest.raises(ValueError, match=key):
+        _run(_args(tmp_path, cache, ratios="20") + [
+            "--export-endpoints", str(tmp_path / "endpoints")])
+    assert not cache.exists()
+
+
+@pytest.mark.parametrize("mode", ["collision", "existing"])
+def test_all_arm_destinations_are_preflighted(tmp_path, monkeypatch, mode):
+    _make_trace(tmp_path)
+    monkeypatch.setenv("SGA_REPLAY_EXPORT_SPEC", str(_write_spec(tmp_path)))
+    monkeypatch.delenv("SGA_REPLAY_EXPORT_DIR", raising=False)
+    export = tmp_path / "endpoints"
+    if mode == "existing":
+        (export / "abs_g_r20_T2").mkdir(parents=True)
+    cache = tmp_path / "cache"
+    ratios = "20.0000001,20.0000002" if mode == "collision" else "20"
+    with pytest.raises(ValueError, match="collision|already exists"):
+        _run(_args(tmp_path, cache, ratios=ratios) + ["--export-endpoints", str(export)])
+    assert not cache.exists()
+
+
+def test_fp32_overflow_and_serialized_nonfinite_are_rejected(tmp_path):
+    catalog = {"p": {"shape": [1]}}
+    with pytest.raises(ValueError, match="non-finite fp32"):
+        replay_export._assemble_parameter(
+            [torch.tensor([1e100], dtype=torch.float64)], "p", catalog,
+            {"p": 0}, [(0, 1)], torch.float64, True)
+    path = tmp_path / "bad.pt"
+    torch.save({"trace_step": 2, "meta": {"step": 2},
+                "payload": {"w": {"p": torch.tensor([float("inf")])}}}, path)
+    with pytest.raises(ValueError, match="non-finite fp32"):
+        replay_export._validate_saved_state(path, ["p"], catalog, 2)
+
+
+def _export_failure_worker(rank, rendezvous, root, mode):
+    dist.init_process_group(
+        "gloo", init_method=rendezvous, rank=rank, world_size=2,
+        timeout=datetime.timedelta(seconds=15))
+    comms = Comms.__new__(Comms)
+    comms.rank = comms.global_rank = rank
+    comms.world = 2
+    comms.distributed = True
+    root = Path(root)
+    config = ("abs_g", 20.0, 2, "adamw", False, "1")
+    sp = SimpleNamespace(entries=[{"name": "p", "p_off": rank, "n": 1}],
+                         lo=rank, hi=rank + 1)
+    dtype = torch.float64 if mode == "dtype" and rank == 1 else torch.float32
+    states = {config: {"p": {"ws": torch.ones(1, dtype=dtype)}}}
+    if mode == "validation" and rank == 1:
+        states[config]["p"]["ws"][0] = float("nan")
+    if mode == "concat" and rank == 0:
+        def fail_cat(*args, **kwargs):
+            raise MemoryError("injected rank0 concat error")
+        torch.cat = fail_cat
+    if mode == "buffer" and rank == 1:
+        original_zeros = torch.zeros
+
+        def fail_buffer(*args, **kwargs):
+            if kwargs.get("dtype") == torch.float32:
+                raise MemoryError("injected rank1 buffer error")
+            return original_zeros(*args, **kwargs)
+        torch.zeros = fail_buffer
+    if mode == "publish" and rank == 0:
+        def fail_publish(*args, **kwargs):
+            raise OSError("injected rank0 publish error")
+        replay_export._publish_endpoint = fail_publish
+    cfg = {"export": {"root": str(root / "endpoints"), "trace_step": 2,
+                      "horizon": 1, "layout": {"catalog_layout_sha256": "x"},
+                      "provenance": {}},
+           "t0": 1, "horizons": [1], "selection_semantics": "topk",
+           "replay_dtype": "fp32", "trace_dtype": "fp32", "norm_fp32": True,
+           "chunk_mb": 1, "seed": 1}
+    outcome = "unexpected success"
+    try:
+        replay_export.export_group_endpoints(
+            [config], states, sp=sp, names=["p"], catalog={"p": {"shape": [2]}},
+            bounds=[(0, 1), (1, 2)], comms=comms, cfg=cfg, window_len=1,
+            num_at={config: {1: 1.0}}, den_at={"adamw": {1: 1.0}}, branch_meta={})
+    except (ValueError, RuntimeError, MemoryError, OSError) as exc:
+        outcome = str(exc)
+    finally:
+        (root / f"outcome-{rank}").write_text(outcome)
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("mode", ["concat", "validation", "dtype", "buffer", "publish"])
+def test_world2_export_local_errors_exit_together(tmp_path, mode):
+    context = mp.spawn(
+        _export_failure_worker,
+        args=(f"file://{tmp_path / 'rdzv'}", str(tmp_path), mode),
+        nprocs=2, join=False)
+    deadline = time.monotonic() + 60
+    try:
+        while not context.join(timeout=1):
+            assert time.monotonic() < deadline, "Gloo export failure did not exit"
+    finally:
+        for process in context.processes:
+            if process.is_alive():
+                process.terminate()
+            process.join(timeout=5)
+    outcomes = [(tmp_path / f"outcome-{rank}").read_text() for rank in range(2)]
+    assert all(outcome != "unexpected success" for outcome in outcomes)
+    assert all("timed out" not in outcome.lower() for outcome in outcomes)
+    failing_rank = 0 if mode in {"concat", "publish"} else 1
+    expected = {"concat": "concat error", "validation": "non-finite ws",
+                "dtype": "dtype/numel mismatch", "buffer": "buffer error",
+                "publish": "publish error"}[mode]
+    assert expected in outcomes[failing_rank]
+    assert "failed" in outcomes[1 - failing_rank]
+    assert not list(tmp_path.rglob("DONE"))
