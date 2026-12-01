@@ -49,12 +49,14 @@ historical routing): which index form this backend transports.
   selection may legitimately transport as elements (eb).
 
 SCHEDULE (``schedule_request`` -> ``resolved_schedule``, serial|
-concurrent): how the compact element path orders the per-slice packs and
+concurrent): how the element path orders the per-slice packs and
 allreduces. ``concurrent`` is taken only when it is requested, the twin
-pair and its streams are prepared, emission is compact, the layout is
-er/eb and ``index_slices == 2``; every other state resolves to
-``serial``. ``prepare()`` builds the pair and the streams only under
-that configuration.
+pair and its streams are prepared, the layout is er/eb and
+``index_slices == 2``; every other state resolves to ``serial``.
+``prepare()`` builds the pair and the streams only under that
+configuration. The compact path keeps the values in the buffer; the
+writeback path under the same schedule gathers, transfers and scatters
+back per slice.
 
 - ``serial``: one allreduce in flight. Slice i+1's pack on the calling
   stream overlaps slice i's transfer, and every slice rides the same
@@ -69,13 +71,16 @@ that configuration.
 
 JOIN (``join_request`` -> ``step_join``, eager|deferred|optimizer): where a
 grad_sync waits for the compact allreduces. ``deferred`` needs the
-``concurrent`` schedule: every bucket of the sync is launched before
-the first join (``allreduce_sparse_deferred``), so a later bucket's
-packs overlap an earlier bucket's transfers, and ``join_pending()``
-completes them all before the sync returns. ``optimizer`` (default)
-withholds the join across the optimizer entry only when the engine proves
-its two-phase AdamW capability; otherwise concurrent communication is joined
-at sync end with an explicit fallback diagnostic.
+``concurrent`` schedule AND compact emission: every bucket of the sync is
+launched before the first join (``allreduce_sparse_deferred``), so a later
+bucket's packs overlap an earlier bucket's transfers, and
+``join_pending()`` orders them all onto the consumer stream before the sync
+returns. ``optimizer``
+(default) withholds the join across the optimizer entry only when the engine
+proves its per-block optimizer capability; otherwise concurrent communication
+is joined at sync end with an explicit fallback diagnostic. The writeback path
+has no deferred form — it scatters its values back and joins at the call's
+return.
 
 Twin-mode runtime gates (probed via the optional ``validate_runtime`` /
 ``prepare`` hooks, only active when ``high_priority_group`` is true):
@@ -290,13 +295,14 @@ class TorchPipelinedIndexBackend:
         """
         if self.schedule_request == "concurrent" and not (
                 self._hiprio and self._slices == _CONCURRENT_SLICES
-                and self.emission == "compact" and self.layout != "bb"):
+                and self.emission in ("compact", "writeback")
+                and self.layout != "bb"):
             raise ValueError(
-                "sga_backend_schedule: concurrent is the validated-optimal "
-                "schedule only under exactly these settings: "
+                "sga_backend_schedule: concurrent needs "
                 "sga_backend_high_priority_group true, "
-                "sga_backend_index_slices 2, compact emission and an er/eb "
-                "layout; got sga_backend_high_priority_group="
+                "sga_backend_index_slices 2 and an er/eb element layout "
+                "(the validated-optimal form additionally uses compact "
+                "emission); got sga_backend_high_priority_group="
                 f"{self._hiprio}, sga_backend_index_slices={self._slices}, "
                 f"sga_backend_emission={self.emission!r}, "
                 f"sga_backend_layout={self.layout!r}. Use "
@@ -310,6 +316,13 @@ class TorchPipelinedIndexBackend:
                 f"sga_backend_schedule={self.schedule_request!r}, "
                 f"sga_backend_timer active={backend_timer.active()}. Use "
                 "sga_backend_join: eager.")
+        if (self.join_request in ("deferred", "optimizer")
+                and self.emission != "compact"):
+            raise ValueError(
+                "sga_backend_join: deferred/optimizer needs compact emission "
+                f"(got {self.emission!r}): the writeback path scatters its "
+                "values back and joins at the call's return. Use "
+                "sga_backend_join: eager.")
 
     # ------------------------------------------------------------- schedule
 
@@ -320,14 +333,15 @@ class TorchPipelinedIndexBackend:
         self.resolved_schedule = self._resolve(
             any(g in self._twins for g in self._twin_alt))
         self.step_join = (self.join_request in ("deferred", "optimizer")
-                          and self.resolved_schedule == "concurrent")
+                          and self.resolved_schedule == "concurrent"
+                          and self.emission == "compact")
         return self.resolved_schedule
 
     def _concurrent_configured(self) -> bool:
         """The request and the config-side prerequisites hold: the only
         state under which prepare() builds the pair."""
         return (self.schedule_request == "concurrent"
-                and self.emission == "compact"
+                and self.emission in ("compact", "writeback")
                 and self.layout in _ELEMENT_LAYOUTS
                 and self._slices == _CONCURRENT_SLICES)
 
@@ -715,14 +729,25 @@ class TorchPipelinedIndexBackend:
     def _allreduce_sparse_writeback(self, grad_data, support, comm_group,
                                     gradient_scaling_factor, reduce_op,
                                     key):
-        """Element-path writeback emission: returns None, also at k == 0."""
+        """Element-path writeback emission: returns None, also at k == 0.
+
+        The concurrent schedule delegates to
+        ``_allreduce_sparse_writeback_concurrent``; the scatters are
+        stream-ordered onto the caller's stream before return (the
+        writeback contract).
+        """
         indices = support.idx
         k = indices.numel()
         if k == 0:
             return None
         gather_buf = self._gather_buf(key, k, grad_data.dtype, grad_data.device)
-        group = self._group_for(comm_group)
         factor = self._factor(gradient_scaling_factor, reduce_op)
+        pair_ready = comm_group in self._twins and comm_group in self._twin_alt
+        if grad_data.is_cuda and self._resolve(pair_ready) == "concurrent":
+            return self._allreduce_sparse_writeback_concurrent(
+                grad_data, indices, gather_buf, k, factor, reduce_op,
+                comm_group)
+        group = self._group_for(comm_group)
         prev = None  # (work, idx, sel)
         for lo, hi in self._bounds(support, k):
             if hi <= lo:
@@ -740,6 +765,63 @@ class TorchPipelinedIndexBackend:
         if prev is not None:
             prev[0].wait()
             scatter_selected(grad_data, prev[1], prev[2])
+        return None
+
+    def _allreduce_sparse_writeback_concurrent(self, grad_data, indices,
+                                               gather_buf, k, factor,
+                                               reduce_op, comm_group):
+        """The concurrent writeback arm.
+
+        The two packs are ordered (the side stream waits the calling stream)
+        and slice 1's pack precedes its allreduce, so the overlap is slice 1's
+        pack with slice 0's allreduce plus the two transfers with each other.
+        ``work.wait()`` records the completion event ON the allreduce stream
+        (default NCCL wait is a stream ordering, not a host block), and
+        ``cur.wait_event`` orders the scatters after it. The writeback
+        contract is therefore stream-ordered: a consumer on the CALLING
+        stream reads the reduced values after this call; the host does not
+        wait for GPU completion, and a blocking-wait environment
+        (TORCH_NCCL_BLOCKING_WAIT=1) weakens the transfer overlap.
+        """
+        bounds = ((0, k // 2), (k // 2, k))
+        (lo0, hi0), (lo1, hi1) = bounds
+        cur = torch.cuda.current_stream()
+        side = self._side
+        twins = (self._twins[comm_group], self._twin_alt[comm_group])
+        packs = [None, None]
+        ar_done = [None, None]
+        if hi0 > lo0:
+            torch.index_select(grad_data, 0, indices[lo0:hi0],
+                               out=gather_buf[lo0:hi0])
+            if factor != 1.0:
+                gather_buf[lo0:hi0] *= factor
+            packs[0] = _record(cur)
+        if hi1 > lo1:
+            side.wait_stream(cur)
+            with torch.cuda.stream(side):
+                torch.index_select(grad_data, 0, indices[lo1:hi1],
+                                   out=gather_buf[lo1:hi1])
+                if factor != 1.0:
+                    gather_buf[lo1:hi1] *= factor
+                packs[1] = _record(side)
+        for p in range(_CONCURRENT_SLICES):
+            if packs[p] is None:
+                continue
+            stream = self._ar_streams[p]
+            stream.wait_event(packs[p])
+            with torch.cuda.stream(stream):
+                work = torch.distributed.all_reduce(
+                    gather_buf[bounds[p][0]:bounds[p][1]], op=reduce_op,
+                    group=twins[p], async_op=True)
+                work.wait()
+                ar_done[p] = _record(stream)
+        # Scatter each slice onto the consumer stream as its own allreduce
+        # lands, so slice 0's writeback can overlap slice 1's transfer.
+        for p, (lo, hi) in enumerate(bounds):
+            if hi <= lo:
+                continue
+            cur.wait_event(ar_done[p])
+            scatter_selected(grad_data, indices[lo:hi], gather_buf[lo:hi])
         return None
 
     def launch_compact(self, grad_data: torch.Tensor, support, comm_group,

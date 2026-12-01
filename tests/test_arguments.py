@@ -113,9 +113,9 @@ def _raw_json(attrs_owner):
 
 def test_flag_table_declared_in_arguments_py():
     """The vocabulary IS the add_argument set: every dest hyphenates to its
-    flag and the historical surface is pinned (51 dests)."""
+    flag and the historical surface is pinned."""
     actions = sga_actions()
-    assert len(actions) == 51, sorted(actions)
+    assert len(actions) == 53, sorted(actions)
     for dest, action in actions.items():
         assert action.option_strings == ["--" + dest.replace("_", "-")], dest
     assert set(sga_defaults()) == {
@@ -141,8 +141,9 @@ def test_flag_table_declared_in_arguments_py():
         "sga_selection_block_size", "sga_selection_block_reduce",
         "sga_optimizer", "sga_optimizer_residual_mean",
         "sga_optimizer_full_sync_inactive_lr_scale",
-        "sga_optimizer_compact_search",
-        "sga_backend", "sga_backend_emission", "sga_backend_layout",
+        "sga_optimizer_compact_search", "sga_clip_scope",
+        "sga_backend", "sga_backend_pipeline",
+        "sga_backend_emission", "sga_backend_layout",
         "sga_backend_high_priority_group",
         "sga_backend_index_slices", "sga_backend_mask_slices",
         "sga_backend_schedule", "sga_backend_join",
@@ -151,7 +152,7 @@ def test_flag_table_declared_in_arguments_py():
         "sga_eval_assert_template_match", "sga_eval_arm",
         "sga_eval_checkpoint_iteration",
     }
-    print("ok: 51 flat flags declared, hyphenation 1:1")
+    print("ok: 53 flat flags declared, hyphenation 1:1")
 
 
 def test_dual_form_equivalence():
@@ -170,6 +171,145 @@ def test_dual_form_equivalence():
     ns_hand = _ns_from_flags(hand)
     assert _raw_json(ns_launcher) == _raw_json(ns_hand)
     print("ok: yaml and hand-written flags validate identically")
+
+
+def test_backend_pipeline_levels_override_the_transport_flags():
+    """--sga-backend-pipeline is the single cumulative knob: each level
+    resolves the five transport flags to its preset and wins over explicit
+    raw spellings (override, loudly)."""
+    expected = {
+        "none": ("writeback", "serial", "eager", 1, False),
+        "pack": ("writeback", "concurrent", "eager", 2, True),
+        "fused": ("compact", "concurrent", "eager", 2, True),
+        "overlap": ("compact", "concurrent", "optimizer", 2, True),
+    }
+    base = ["--sga-enabled", "true", "--sga-cycle-start-iter", "20",
+            "--sga-cycle-period", "8", "--sga-score", "update",
+            "--sga-selection-method", "histogram",
+            "--sga-selection-histogram-mode", "balanced",
+            "--sga-selection-ratio-percent", "10",
+            "--sga-optimizer", "adamw",
+            "--sga-backend", "torch_pipelined_index"]
+    for level, values in expected.items():
+        ns = _ns_from_flags(base + ["--sga-backend-pipeline", level])
+        assert (ns.sga_backend_emission, ns.sga_backend_schedule,
+                ns.sga_backend_join, ns.sga_backend_index_slices,
+                ns.sga_backend_high_priority_group) == values, level
+        assert ns.sga_backend_layout == "er", level
+    ns = _ns_from_flags(base + ["--sga-backend-pipeline", "pack",
+                                "--sga-backend-emission", "compact",
+                                "--sga-backend-join", "optimizer"])
+    assert (ns.sga_backend_emission, ns.sga_backend_join) == \
+        ("writeback", "eager")
+    # the level is a torch_pipelined_index concept, not a universal switch
+    expect_error(lambda: _ns_from_flags(
+        base[:-2] + ["--sga-backend", "torch_pipelined_mask",
+                     "--sga-backend-pipeline", "pack"]),
+        "torch_pipelined_index optimization level")
+    print("ok: backend-pipeline levels override the five transport flags")
+
+
+def test_backend_pipeline_yaml_route_and_disabled_inert():
+    """The launcher yaml route emits the same level flag and resolves the
+    same effective config as the hand spelling; under sga_enabled false the
+    level is inert (validation returns before the override)."""
+    base = ["--sga-enabled", "true", "--sga-cycle-start-iter", "20",
+            "--sga-cycle-period", "8", "--sga-score", "update",
+            "--sga-selection-method", "histogram",
+            "--sga-selection-histogram-mode", "balanced",
+            "--sga-selection-ratio-percent", "10",
+            "--sga-optimizer", "adamw",
+            "--sga-backend", "torch_pipelined_index"]
+    cfg = _cfg_with_sga(dict(ENABLED, sga_backend_pipeline="pack"))
+    tokens = _flags_of(cfg)
+    assert tokens[tokens.index("--sga-backend-pipeline") + 1] == "pack"
+    ns = _ns_from_flags(tokens)
+    assert (ns.sga_backend_emission, ns.sga_backend_schedule,
+            ns.sga_backend_join, ns.sga_backend_index_slices,
+            ns.sga_backend_high_priority_group) == \
+        ("writeback", "concurrent", "eager", 2, True)
+    ns_off = _ns_from_flags(["--sga-enabled", "false",
+                             "--sga-backend-pipeline", "pack",
+                             "--sga-backend-emission", "compact"])
+    assert ns_off.sga_backend_pipeline == "pack"
+    assert ns_off.sga_backend_emission == "compact"
+    # the level is part of the raw config identity (the resume guard's
+    # comparison face) — an equivalent raw spelling is a different key set
+    raw = sga_config_attrs(_parse(base))
+    pip = sga_config_attrs(_parse(base + ["--sga-backend-pipeline",
+                                          "overlap"]))
+    assert "sga_backend_pipeline" in raw and raw["sga_backend_pipeline"] is None
+    assert pip["sga_backend_pipeline"] == "overlap"
+    print("ok: pipeline yaml route + disabled inert + raw identity")
+
+
+def test_backend_pipeline_all_five_conflicts_and_layout_matrix():
+    """The level wins over every one of the five raw flags, and the block
+    transport matrix is explicit: pack/fused/overlap refuse bb (auto or
+    explicit), none keeps the naive block path."""
+    base = ["--sga-enabled", "true", "--sga-cycle-start-iter", "20",
+            "--sga-cycle-period", "8", "--sga-score", "update",
+            "--sga-selection-method", "histogram",
+            "--sga-selection-histogram-mode", "balanced",
+            "--sga-selection-ratio-percent", "10",
+            "--sga-optimizer", "adamw",
+            "--sga-backend", "torch_pipelined_index"]
+    ns = _ns_from_flags(base + [
+        "--sga-backend-pipeline", "none",
+        "--sga-backend-emission", "compact",
+        "--sga-backend-schedule", "concurrent",
+        "--sga-backend-join", "optimizer",
+        "--sga-backend-index-slices", "3",
+        "--sga-backend-high-priority-group", "true"])
+    assert (ns.sga_backend_emission, ns.sga_backend_schedule,
+            ns.sga_backend_join, ns.sga_backend_index_slices,
+            ns.sga_backend_high_priority_group) == \
+        ("writeback", "serial", "eager", 1, False)
+    for level in ("pack", "fused", "overlap"):
+        expect_error(lambda level=level: _ns_from_flags(
+            base + ["--sga-selection-block-size", "1024",
+                    "--sga-backend-pipeline", level]),
+            "rides the element path")
+    ns_bb = _ns_from_flags(base + ["--sga-selection-block-size", "1024",
+                                   "--sga-backend-pipeline", "none"])
+    assert ns_bb.sga_backend_layout == "bb"
+    # an explicit layout=bb is the same refusal: changing only block_size
+    # does not repair it
+    for level in ("pack", "fused", "overlap"):
+        expect_error(lambda level=level: _ns_from_flags(
+            base + ["--sga-selection-block-size", "1024",
+                    "--sga-backend-layout", "bb",
+                    "--sga-backend-pipeline", level]),
+            "rides the element path")
+    print("ok: pipeline overrides all five flags; bb matrix holds")
+
+
+def test_clip_scope_combinations():
+    """clip_scope=block is an optimizer-overlap algorithm variant: it is
+    accepted only on the canonical torch_pipelined_index + compact +
+    optimizer-join path, and refused where the altered numerics cannot be
+    realized or are pinned (shadow, other joins/backends, writeback)."""
+    base = ["--sga-enabled", "true", "--sga-cycle-start-iter", "20",
+            "--sga-cycle-period", "8", "--sga-score", "update",
+            "--sga-selection-method", "histogram",
+            "--sga-selection-histogram-mode", "balanced",
+            "--sga-selection-ratio-percent", "10",
+            "--sga-optimizer", "adamw",
+            "--sga-backend", "torch_pipelined_index"]
+    ns = _ns_from_flags(base + ["--sga-clip-scope", "block"])
+    assert ns.sga_clip_scope == "block"
+    for extra, needle in (
+            (["--sga-backend-join", "eager"],
+             "needs sga_backend_join: optimizer"),
+            (["--sga-shadow", "true"], "refused with sga_shadow"),
+            (["--sga-backend", "torch_pipelined_mask"],
+             "torch_pipelined_index optimizer-overlap feature"),
+            (["--sga-backend-emission", "writeback"],
+             "needs compact emission")):
+        expect_error(lambda extra=extra: _ns_from_flags(
+            base + ["--sga-clip-scope", "block"] + extra), needle)
+    assert _ns_from_flags(base).sga_clip_scope == "global"
+    print("ok: clip-scope combinations")
 
 
 def test_dual_form_explicit_null_round_trip():

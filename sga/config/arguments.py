@@ -440,6 +440,23 @@ def _add_sga_optimizer_args(parser: argparse.ArgumentParser):
              "plain full-depth bisection (the historical form). "
              "Silently ignored on writeback-emission runs and the torch "
              "fallback path. Default table.")
+    group.add_argument(
+        "--sga-clip-scope", type=str, default="global",
+        choices=("global", "block"),
+        help="clip semantics on the optimizer-overlap path (join=optimizer, "
+             "compact emission). 'global' keeps the exact global clip "
+             "norm: the engine certifies c=1 from a rigorous upper bound "
+             "(local payload sums + one scalar allreduce) before the "
+             "value allreduces finish; certified steps update each block "
+             "as its own allreduce completes, non-certified steps fall "
+             "back to the joined global-clip path. 'block' uses a "
+             "per-block coefficient c_r computed from that block's "
+             "(aligned dense range's) reduced values, so every block "
+             "updates as soon as its own allreduce completes (the full "
+             "fused-optimizer/allreduce overlap) — this is a DIFFERENT "
+             "training algorithm: the range/slice partition enters the "
+             "numerics, and no dense-parity guarantee applies. "
+             "Default global.")
 
 
 def _add_sga_backend_args(parser: argparse.ArgumentParser):
@@ -451,9 +468,30 @@ def _add_sga_backend_args(parser: argparse.ArgumentParser):
              "representation — with --sga-enabled true a sparse backend "
              "must be named (registered names are the choices).")
     group.add_argument(
+        "--sga-backend-pipeline", type=str, default=None,
+        choices=("none", "pack", "fused", "overlap"),
+        help="torch_pipelined_index only: the cumulative optimization level "
+             "— ONE knob that, when set, OVERRIDES "
+             "--sga-backend-emission/-schedule/-join/-index-slices/"
+             "-high-priority-group (the level wins over those flags; "
+             "layout stays orthogonal). Each level adds exactly one "
+             "technique: 'none' = naive gather + allreduce + scatter "
+             "(1 slice, serial, eager, plain group); 'pack' = the "
+             "pack/comm-overlap technique (2 equal slices on the "
+             "high-priority twin pair, both in flight, writeback, eager); "
+             "'fused' = pack + the fused unpack/optimizer technique "
+             "(compact emission, the optimizer consumes (idx, values)); "
+             "'overlap' = fused + the optimizer/allreduce overlap (the "
+             "per-block optimizer runs as each allreduce lands, with the "
+             "clip scope selected by --sga-clip-scope and its runtime "
+             "eligibility fallback). Set this instead of spelling the "
+             "individual flags. Default None (unset: the individual flags "
+             "apply as before).")
+    group.add_argument(
         "--sga-backend-emission", type=str, default="auto",
         choices=("auto", "compact", "writeback"),
-        help="how the sparse allreduce hands its result to the optimizer: "
+        help="overridden by --sga-backend-pipeline when that is set. "
+             "How the sparse allreduce hands its result to the optimizer: "
              "'compact' keeps the communicated values in the compact "
              "buffer (the optimizer's merge-join kernel consumes "
              "(idx, values) directly; deterministic compact grad-norm); "
@@ -487,38 +525,44 @@ def _add_sga_backend_args(parser: argparse.ArgumentParser):
              "(torch_pipelined_mask) — refused when set explicitly.")
     group.add_argument(
         "--sga-backend-high-priority-group", type=sga_bool, default=True,
-        help="torch_pipelined_index only: true runs sparse collectives on "
+        help="overridden by --sga-backend-pipeline when that is set. "
+             "torch_pipelined_index only: true runs sparse collectives on "
              "a high-priority twin NCCL process group (the transport the "
              "concurrent schedule needs); false runs them on the training "
              "world's own group (the plain transport: serial schedule "
              "only, no extra communicator residency). Default true.")
     group.add_argument(
         "--sga-backend-index-slices", type=int, default=2,
-        help="torch_pipelined_index only: number of idx slices pipelined "
+        help="overridden by --sga-backend-pipeline when that is set. "
+             "torch_pipelined_index only: number of idx slices pipelined "
              "against the allreduces (enforced >= 1). Default 2.")
     group.add_argument(
         "--sga-backend-schedule", type=str, default="concurrent",
         choices=("concurrent", "serial"),
-        help="torch_pipelined_index only: how the compact element path "
+        help="overridden by --sga-backend-pipeline when that is set. "
+             "torch_pipelined_index only: how the element path "
              "orders the per-slice allreduces. concurrent = two equal "
-             "slices reduced at once on the high-priority twin pair — the "
-             "validated optimum, defined only for index_slices 2 with "
-             "compact emission on an er/eb layout and refused otherwise; "
-             "serial = one allreduce in flight, the choreography to use "
-             "for any other setting. Default concurrent.")
+             "slices reduced at once on the high-priority twin pair "
+             "(index_slices 2 on an er/eb layout; the writeback pack arm "
+             "rides the same schedule); serial = one allreduce in flight, "
+             "the choreography to use for any other setting. Default "
+             "concurrent.")
     group.add_argument(
         "--sga-backend-join", type=str, default="optimizer",
         choices=("eager", "deferred", "optimizer"),
-        help="torch_pipelined_index only: where a grad_sync waits for "
+        help="overridden by --sga-backend-pipeline when that is set. "
+             "torch_pipelined_index only: where a grad_sync waits for "
              "compact allreduces. eager = each bucket is joined before "
              "the next starts; deferred = all buckets are launched first "
              "and joined once at the end of the sync; needs the "
-             "concurrent schedule. optimizer (default) defers values until "
-             "two-phase AdamW consumes them; requires canonical BF16/no-scaler "
-             "Megatron, timing_log_level=0 with actual DummyTimers and no "
-             "gradient tail consumers. Otherwise uses concurrent joined "
-             "communication with an explicit fallback log. Timers force joined "
-             "execution; optimizer overlap is then disabled.")
+             "concurrent schedule. optimizer (default) overlaps the "
+             "per-block optimizer with the in-flight allreduces — certified "
+             "c=1 under --sga-clip-scope global, per-block coefficients "
+             "under block; requires canonical BF16/no-scaler Megatron, "
+             "timing_log_level=0 with actual DummyTimers and no gradient "
+             "tail consumers. Otherwise uses concurrent joined communication "
+             "with an explicit fallback log. Timers force joined execution; "
+             "optimizer overlap is then disabled.")
     group.add_argument(
         "--sga-backend-mask-slices", type=int, default=2,
         help="torch_pipelined_mask only: mask slices pipelined against "

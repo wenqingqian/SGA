@@ -145,9 +145,13 @@ def _test_optimizer_overlap_steps(device, group):
         if fast._active_support is not None:
             for a, b in zip(fast._active_support.buckets, joined._active_support.buckets):
                 assert torch.equal(a.mask_u8, b.mask_u8), step
-    assert fast.optimizer_overlap_steps == 3
+    # Certified steps run the per-block path; certificate-failed steps fall
+    # back to the joined global clip.
+    assert fast.optimizer_overlap_steps >= 1
+    assert fast.certified_c1_steps == fast.optimizer_overlap_steps
     if dist.get_rank() == 0:
-        print("ok: two-phase engine vs joined: 3 buckets/6 records, clip/fold/boundary/alias")
+        print("ok: per-block engine vs joined: 3 buckets/6 records, "
+              "certified/fallback, clip/fold/boundary/alias")
 
 
 def main():
@@ -604,6 +608,84 @@ def main():
     # the payload scale and the reduce op ride both schedules alike
     _agree(support, 1.0, op, a + b, 60)
     _agree(support, 1.0, dist.ReduceOp.AVG, (a + b) / 2, 61)
+
+    # --- concurrent writeback: the pack/comm-overlap level without the
+    # compact handoff. pack1 overlaps AR0, the two transfers overlap, and
+    # the scatters are stream-ordered on the caller's stream before return
+    # (not host-completed). Each arm runs its own prepare(); the concurrent
+    # arm must build the pair/streams.
+    _seed(sga_backend_high_priority_group=True, sga_backend_layout="er",
+          sga_backend_schedule="serial", sga_backend_emission="writeback",
+          sga_backend_join="eager")
+    wb_ser = TorchPipelinedIndexBackend()
+    wb_ser.prepare(group, device=device)
+    assert len(wb_ser._twins) == 1 and wb_ser._twin_alt == {}
+    assert wb_ser._ar_streams is None and wb_ser._side is None
+    assert wb_ser.resolved_schedule == "serial"
+    assert wb_ser.step_join is False
+    _seed(sga_backend_high_priority_group=True, sga_backend_layout="er",
+          sga_backend_schedule="concurrent", sga_backend_emission="writeback",
+          sga_backend_join="eager")
+    wb_conc = TorchPipelinedIndexBackend()
+    wb_conc.prepare(group, device=device)
+    assert wb_conc._twin_alt and wb_conc._ar_streams and wb_conc._side
+    assert wb_conc.resolved_schedule == "concurrent"
+    assert wb_conc.step_join is False
+
+    def _wb_agree(sup, fac, reduce, expected, key, vec=local):
+        g_c, g_s = vec.clone(), vec.clone()
+        out_c = wb_conc.allreduce_sparse(g_c, sup, group, fac, reduce,
+                                         key=key)
+        out_s = wb_ser.allreduce_sparse(g_s, sup, group, fac, reduce,
+                                        key=key)
+        torch.cuda.synchronize()
+        assert out_c is None and out_s is None, key
+        act = sup.mask_u8 > 0
+        assert torch.equal(g_c, g_s), f"writeback schedules differ (key {key})"
+        assert torch.equal(g_c[act], expected[act]), \
+            f"writeback values wrong (key {key})"
+        assert torch.equal(g_c[~act], vec[~act]), \
+            f"writeback residual (key {key})"
+
+    for i, sup in enumerate(sweep):
+        _wb_agree(sup, factor, op, (a + b) * factor, 80 + i)
+    _wb_agree(support, 1.0, op, a + b, 90)
+    _wb_agree(support, 1.0, dist.ReduceOp.AVG, (a + b) / 2, 91)
+
+    # consecutive calls on the SAME persistent buffer (same key) and the
+    # same caller stream: the snapshot after each call is stream-ordered
+    # (no global sync until the end), and the evolving sequence stays
+    # bitwise equal to serial writeback. Varying k exercises the reused
+    # gather buffer across shrink/grow.
+    seq = (sweep[0], sweep[5], sweep[3], sweep[0])
+    g_c, g_s = local.clone(), local.clone()
+    snap_c, snap_s = [], []
+    for step, sup in enumerate(seq):
+        assert wb_conc.allreduce_sparse(g_c, sup, group, factor, op,
+                                        key=100) is None, step
+        snap_c.append(g_c.clone())
+        assert wb_ser.allreduce_sparse(g_s, sup, group, factor, op,
+                                        key=100) is None, step
+        snap_s.append(g_s.clone())
+    torch.cuda.synchronize()
+    for step, (snap_a, snap_b) in enumerate(zip(snap_c, snap_s)):
+        assert torch.equal(snap_a, snap_b), \
+            f"sequential writeback call {step} differs"
+
+    with tempfile.TemporaryDirectory() as td:
+        backend_timer.configure(td, rank=rank)
+        try:
+            g_t = local.clone()
+            assert wb_conc.allreduce_sparse(g_t, support, group, factor,
+                                            op, key=101) is None
+            torch.cuda.synchronize()
+            g_ref = local.clone()
+            assert wb_ser.allreduce_sparse(g_ref, support, group, factor,
+                                           op, key=102) is None
+            torch.cuda.synchronize()
+            assert torch.equal(g_t, g_ref), "timer-on writeback differs"
+        finally:
+            backend_timer.reset()
 
     # one injected twin, or a group the pair was never built for, runs the
     # serial choreography to the same end state

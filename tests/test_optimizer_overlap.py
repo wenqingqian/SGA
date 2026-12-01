@@ -1,5 +1,5 @@
 # Copyright (c) 2026, SGA framework contributors.
-"""Two-phase optimizer integration and communication dependency tests."""
+"""Per-block optimizer overlap and communication dependency tests."""
 
 import copy
 import sys
@@ -17,10 +17,11 @@ from test_engine_unit import (
 )
 
 
-def _fixture(monkeypatch, overlap=True):
+def _fixture(monkeypatch, overlap=True, clip_scope="global"):
     torch.manual_seed(310)
     chunk = _FakeChunk()
     engine = _build_engine(_ABS_M)
+    engine._clip_scope = clip_scope
     mp = _FakeMPOpt(chunk)
     mp.state_dict = lambda: mp.optimizer.state_dict()
     mp.sharded_state_dict = lambda: mp.optimizer.state_dict()
@@ -57,17 +58,20 @@ def _fixture(monkeypatch, overlap=True):
         monkeypatch.setattr(engine.backend, "_resolve", lambda pair: "concurrent")
     engine._overlap_eligible = lambda step: overlap
     engine._validate_overlap_aliases = lambda *args, **kwargs: events.append("alias")
-    for name in ("sparse_inactive_step", "sparse_selected_step"):
+    for name in ("sparse_range_step", "sparse_step"):
         original = getattr(engine.opt, name)
-        def phase(ctx, _original=original, _name=name):
+        def phase(ctx, *args, _original=original, _name=name, **kwargs):
             events.append(_name)
-            return _original(ctx)
+            return _original(ctx, *args, **kwargs)
         monkeypatch.setattr(engine.opt, name, phase)
     return engine, chunk, mp, events
 
 
-@pytest.mark.parametrize("clip", [0.01, 100000.0])
-def test_two_phase_complete_step_matches_joined(monkeypatch, clip):
+@pytest.mark.parametrize("clip,certified", [(0.01, False), (100000.0, True)])
+def test_per_range_step_matches_joined(monkeypatch, clip, certified):
+    """certified c=1 steps and the certificate-failed fallback are both
+    bitwise the joined global-clip path; the overlap engine differs only in
+    WHEN the per-bucket values are consumed."""
     overlap, chunk, mp, events = _fixture(monkeypatch)
     joined, ref_chunk, ref_mp, _ = _fixture(monkeypatch, overlap=False)
     mp.config.clip_grad = ref_mp.config.clip_grad = clip
@@ -83,8 +87,17 @@ def test_two_phase_complete_step_matches_joined(monkeypatch, clip):
         b = joined.optimizer_step(ref_mp, [ref_chunk], 6)
     assert a == b
     assert events.index("pack") < events.index("prepare")
-    assert events.index("sparse_inactive_step") < events.index("ar")
-    assert events.index("ar") < events.index("sparse_selected_step")
+    assert events.index("alias") < events.index("ar")
+    if certified:
+        assert events.index("ar") < events.index("sparse_range_step")
+        assert "sparse_step" not in events
+        assert overlap.optimizer_overlap_steps == 1
+        assert overlap.certified_c1_steps == 1
+    else:
+        assert events.index("ar") < events.index("sparse_step")
+        assert "sparse_range_step" not in events
+        assert overlap.optimizer_overlap_steps == 0
+        assert overlap.certified_c1_steps == 0
     for p, q in zip(mp.main_params, ref_mp.main_params):
         assert torch.equal(p, q)
         for key in mp.optimizer.state[p]:
@@ -92,8 +105,44 @@ def test_two_phase_complete_step_matches_joined(monkeypatch, clip):
                                torch.as_tensor(ref_mp.optimizer.state[q][key]))
     assert [r.step for r in overlap._records] == [6, 6]
     assert torch.equal(chunk.bucket.grad_data, ref_chunk.bucket.grad_data)
-    assert overlap.optimizer_overlap_steps == 1
     assert not overlap.backend.pending_handles
+
+
+def test_block_clip_scope_uses_per_bucket_coefficients(monkeypatch):
+    """clip_scope=block: each range's coefficient comes from its own
+    reduced values, and the certified-c=1 counter stays zero."""
+    engine, chunk, mp, events = _fixture(monkeypatch, clip_scope="block")
+    mp.config.clip_grad = 0.01
+    coeffs = []
+    original = engine.opt.sparse_range_step
+
+    def record(ctx, bucket_state, dense_lo, dense_hi, coeff):
+        coeffs.append(coeff)
+        return original(ctx, bucket_state, dense_lo, dense_hi, coeff)
+
+    monkeypatch.setattr(engine.opt, "sparse_range_step", record)
+    with _ReplicaWorld(world=1):
+        _accumulate_into_bucket(chunk)
+        engine.grad_sync(chunk, False)
+        ok, grad_norm, _ = engine.optimizer_step(mp, [chunk], 6)
+    assert ok and grad_norm is not None
+    assert coeffs and all(c < 1.0 for c in coeffs), coeffs
+    assert engine.optimizer_overlap_steps == 1
+    assert engine.certified_c1_steps == 0
+    assert "sparse_range_step" in events and "sparse_step" not in events
+
+
+def test_block_clip_scope_refuses_trace_steps(monkeypatch):
+    """A trace dump needs one uniform post-clip view; block clip has a
+    per-bucket coefficient, so the step is refused loudly (global scope is
+    the replay/trace path)."""
+    engine, chunk, mp, events = _fixture(monkeypatch, clip_scope="block")
+    engine._trace = SimpleNamespace(wants=lambda step: (True, False))
+    with _ReplicaWorld(world=1):
+        _accumulate_into_bucket(chunk)
+        engine.grad_sync(chunk, False)
+        with pytest.raises(SGAEngineError, match="trace dumps"):
+            engine.optimizer_step(mp, [chunk], 6)
 
 
 def test_found_inf_drains_without_advancing_or_writing(monkeypatch):
@@ -113,15 +162,15 @@ def test_found_inf_drains_without_advancing_or_writing(monkeypatch):
     assert not engine._poisoned
 
 
-@pytest.mark.parametrize("where", ["refresh", "inactive", "selected", "copy"])
+@pytest.mark.parametrize("where", ["refresh", "range", "copy"])
 def test_partial_step_exception_drains_poison_and_blocks_export(monkeypatch, where):
     engine, chunk, mp, events = _fixture(monkeypatch)
+    monkeypatch.setattr(engine, "_certify_c1", lambda mp_opt: True)
     def fail(*args, **kwargs):
         raise RuntimeError("injected failure")
     owner, name = {
         "refresh": (engine, "_refresh_records"),
-        "inactive": (engine.opt, "sparse_inactive_step"),
-        "selected": (engine.opt, "sparse_selected_step"),
+        "range": (engine.opt, "sparse_range_step"),
         "copy": (mp, "_copy_main_params_to_model_params"),
     }[where]
     monkeypatch.setattr(owner, name, fail)

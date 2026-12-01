@@ -108,6 +108,42 @@ def parse_layer_patterns(raw):
     return sorted(out) or None
 
 
+# Levels are cumulative; `deferred` is a cross-bucket variant of the same
+# join point, not a level, so it stays a raw-args-only spelling. Layout is
+# orthogonal: pack/fused/overlap ride the element path (er/eb) and refuse
+# bb; none keeps the naive block path legal.
+_PIPELINE_PRESETS = {
+    "none": {
+        "sga_backend_emission": "writeback",
+        "sga_backend_schedule": "serial",
+        "sga_backend_join": "eager",
+        "sga_backend_index_slices": 1,
+        "sga_backend_high_priority_group": False,
+    },
+    "pack": {
+        "sga_backend_emission": "writeback",
+        "sga_backend_schedule": "concurrent",
+        "sga_backend_join": "eager",
+        "sga_backend_index_slices": 2,
+        "sga_backend_high_priority_group": True,
+    },
+    "fused": {
+        "sga_backend_emission": "compact",
+        "sga_backend_schedule": "concurrent",
+        "sga_backend_join": "eager",
+        "sga_backend_index_slices": 2,
+        "sga_backend_high_priority_group": True,
+    },
+    "overlap": {
+        "sga_backend_emission": "compact",
+        "sga_backend_schedule": "concurrent",
+        "sga_backend_join": "optimizer",
+        "sga_backend_index_slices": 2,
+        "sga_backend_high_priority_group": True,
+    },
+}
+
+
 def _dead_config_exceptions(args) -> None:
     """Dead-config refusals that are worth their loudness (user-curated
     list): everything else that a config path does not read is silently
@@ -181,6 +217,35 @@ def validate_sga_args(args=None) -> None:
     plugin_class("selection", args.sga_selection)
     plugin_class("optimizer", args.sga_optimizer)
     plugin_class("backend", args.sga_backend)
+
+    # --- backend pipeline level: ONE cumulative knob over the transport
+    # flags. Applied BEFORE every rule that reads those flags, so the level
+    # wins over explicit raw spellings — with a warning, never silently —
+    # and the downstream validation/backend construction sees the effective
+    # values.
+    pipeline = getattr(args, "sga_backend_pipeline", None)
+    if pipeline is not None:
+        if pipeline not in _PIPELINE_PRESETS:
+            raise ValueError(
+                f"sga_backend_pipeline must be none|pack|fused|overlap "
+                f"(got {pipeline!r})")
+        if args.sga_backend != "torch_pipelined_index":
+            raise ValueError(
+                f"sga_backend_pipeline '{pipeline}' is a torch_pipelined_index "
+                f"optimization level (got backend '{args.sga_backend}'); "
+                "the individual flags/spellings apply to the other backends")
+        preset = _PIPELINE_PRESETS[pipeline]
+        overridden = []
+        for dest, value in preset.items():
+            current = getattr(args, dest)
+            if current != value:
+                overridden.append(f"{dest}={current!r}->{value!r}")
+            setattr(args, dest, value)
+        if overridden and os.environ.get("RANK", "0") == "0":
+            # rank-0 only: validation runs per rank in the training process
+            # (and once more in the launcher's pre-validation).
+            print(f"[sga] WARNING: sga_backend_pipeline '{pipeline}' "
+                  "overrides " + ", ".join(overridden), flush=True)
 
     # --- cycle (incl. percent resolution and the decouple calendar) ---
     if args.sga_cycle_start_iter_percent is not None:
@@ -368,6 +433,37 @@ def validate_sga_args(args=None) -> None:
                 "every step is a full sync (no sparse rounds, no "
                 "mask-inactive tail), the knob would be dead config")
 
+    # --- clip scope (the optimizer-overlap path only) ---
+    # 'block' is a different training algorithm (the block partition enters
+    # the numerics), so it is refused wherever the optimizer overlap does
+    # not exist or the numerics are pinned.
+    clip_scope = getattr(args, "sga_clip_scope", "global")
+    if clip_scope not in ("global", "block"):
+        raise ValueError(
+            f"sga_clip_scope must be global|block (got {clip_scope!r})")
+    if clip_scope == "block":
+        if shadow:
+            raise ValueError(
+                "sga_clip_scope 'block' is refused with sga_shadow true: "
+                "shadow replicates the stock global clip bitwise and the "
+                "per-block coefficient deviates by design")
+        if args.sga_backend_join != "optimizer":
+            raise ValueError(
+                "sga_clip_scope 'block' needs sga_backend_join: optimizer "
+                "(the per-block coefficient is what makes the "
+                f"optimizer/allreduce overlap possible); got "
+                f"{args.sga_backend_join!r}")
+        if args.sga_backend != "torch_pipelined_index":
+            raise ValueError(
+                "sga_clip_scope 'block' is a torch_pipelined_index "
+                f"optimizer-overlap feature (got backend "
+                f"'{args.sga_backend}')")
+        if args.sga_backend_emission == "writeback":
+            raise ValueError(
+                "sga_clip_scope 'block' needs compact emission: the "
+                "per-block coefficient is computed from the joined compact "
+                "values (got writeback)")
+
     # --- emission ↔ backend pairing ('compact' is a switch only
     # torch_pipelined_index implements — the writeback-inherent backends
     # have no compact handoff to give) ---
@@ -446,6 +542,16 @@ def validate_sga_args(args=None) -> None:
             args.sga_backend_layout = resolve_layout(
                 args.sga_backend_layout, block_size)
         layout = args.sga_backend_layout
+        # The pipeline levels ride the element path (er/eb): `pack` would
+        # otherwise hit the backend's concurrent-layout refusal only after
+        # attach. Refuse with the level's own name here.
+        if pipeline in ("pack", "fused", "overlap") and layout == "bb":
+            raise ValueError(
+                f"sga_backend_pipeline '{pipeline}' rides the element path "
+                f"(er/eb); layout 'bb' is the block transport. For element "
+                "selection use sga_selection_block_size 1 with layout "
+                "er/auto; to keep block selection set sga_backend_layout "
+                "'eb' (transported as the expanded element idx)")
         # Block-granularity comm-path constraints. The mask stays the
         # canonical support form, so a block-structured mask is CORRECT on
         # every backend; the layout only routes WHICH index form the

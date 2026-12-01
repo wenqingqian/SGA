@@ -289,7 +289,8 @@ def test_inv4_every_knob_documented_and_typed():
         assert isinstance(action.help, str) and action.help.strip(), dest
         assert action.default is not None or dest in (
             "sga_score", "sga_selection_method", "sga_selection_ratio_percent",
-            "sga_backend", "sga_trace_dir", "sga_backend_timer",
+            "sga_backend", "sga_backend_pipeline", "sga_trace_dir",
+            "sga_backend_timer",
             "sga_trace_branch_points", "sga_cycle_start_iter_percent",
             "sga_cycle_full_sync_interval", "sga_always_sync_layers",
             "sga_eval_trace_state", "sga_eval_output", "sga_eval_arm",
@@ -341,7 +342,10 @@ def test_inv4_historical_surface_pinned():
         "sga_optimizer_residual_mean": (False, "bool", ()),
         "sga_optimizer_full_sync_inactive_lr_scale": (1.0, "float", ()),
         "sga_optimizer_compact_search": ("table", "str", ("table", "bisection")),
+        "sga_clip_scope": ("global", "str", ("global", "block")),
         "sga_backend": ("dense", "str", ()),
+        "sga_backend_pipeline": (None, "str",
+                                 ("none", "pack", "fused", "overlap")),
         "sga_backend_emission": ("auto", "str", ("auto", "compact", "writeback")),
         "sga_backend_layout": ("auto", "str", ("auto", "er", "eb", "bb")),
         "sga_backend_high_priority_group": (True, "bool", ()),
@@ -729,13 +733,18 @@ def test_inv6_every_declared_dest_has_one_consumer():
             assert not ga & gb, f"double-claimed non-axis dests: {ga & gb}"
     covered = set().union(*groups.values()) - legal
     declared = set(sga_defaults())
-    _NON_CONSUMERS = {"sga_cycle_start_iter_percent", "sga_checks"}
+    # validation-only keys: the percent spelling resolves into
+    # sga_cycle_start_iter, sga_checks gates every sga_checks_* write-back,
+    # and sga_backend_pipeline resolves into the five transport flags
+    # before any runtime consumer reads them — none is read at runtime.
+    _NON_CONSUMERS = {"sga_cycle_start_iter_percent", "sga_checks",
+                      "sga_backend_pipeline"}
     assert not declared - covered - _NON_CONSUMERS, \
         f"unclaimed dests: {declared - covered - _NON_CONSUMERS}"
     # the percent spelling is resolved away by validation (write-back
     # onto sga_cycle_start_iter), and sga_checks is consumed by
     # validation itself (the master write-back — sga.config is excluded
-    # from this scan by design) — the two deliberate non-consumers
+    # from this scan by design) — the deliberate non-consumers
     print("ok: every declared dest has exactly one consumer class")
 
 

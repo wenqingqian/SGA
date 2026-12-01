@@ -862,13 +862,18 @@ def test_backend_emission_param_resolution():
     _seed(sga_backend_emission="writeback",
           sga_backend_schedule="serial", sga_backend_join="eager")
     assert TorchPipelinedIndexBackend().emission == "writeback"
+    # the concurrent writeback arm is the pack/comm-overlap level: the
+    # schedule accepts it, only the deferred/optimizer join does not
+    _seed(sga_backend_emission="writeback",
+          sga_backend_schedule="concurrent", sga_backend_join="eager")
+    assert TorchPipelinedIndexBackend().emission == "writeback"
     _seed(sga_backend_emission="writeback",
           sga_backend_schedule="concurrent", sga_backend_join="optimizer")
     try:
         TorchPipelinedIndexBackend()
-        raise AssertionError("concurrent writeback accepted")
+        raise AssertionError("optimizer join accepted writeback")
     except ValueError as e:
-        assert "compact emission" in str(e), e
+        assert "needs compact emission" in str(e), e
     _seed(sga_backend_emission="compact")
     assert TorchPipelinedIndexBackend().emission == "compact"
     _seed()

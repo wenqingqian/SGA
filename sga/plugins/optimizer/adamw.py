@@ -223,7 +223,6 @@ if _HAS_TRITON:
         BLOCK_SIZE: tl.constexpr, SEARCH_DEPTH: tl.constexpr,
         LANE_DEPTH: tl.constexpr,
         APPLY_COEFF: tl.constexpr, FOLD: tl.constexpr,
-        PHASE: tl.constexpr = "all",
     ):
         """Compact-emission grad-correct: merge-join against the bucket-level
         sorted idx/values.
@@ -295,24 +294,14 @@ if _HAS_TRITON:
         inseg = la < q
         fidx = tl.load(idx_ptr + la, mask=inseg, other=-1)
         found = valid & inseg & (fidx == coords)
-        if PHASE == "inactive":
-            write_mask = valid & (~found)
-            grad = tl.zeros([BLOCK_SIZE], tl.float32)
-        else:
-            if PHASE == "selected":
-                write_mask = valid & found
-            else:
-                write_mask = valid
-            val = tl.load(val_ptr + la, mask=found, other=0.0)
-            grad = tl.where(found, val, 0.0)
-            if APPLY_COEFF:
-                grad = tl.where(found, grad * coeff, grad)
+        write_mask = valid
+        val = tl.load(val_ptr + la, mask=found, other=0.0)
+        grad = tl.where(found, val, 0.0)
+        if APPLY_COEFF:
+            grad = tl.where(found, grad * coeff, grad)
 
-        if FOLD and PHASE != "inactive":
-            if PHASE == "selected":
-                raw = tl.load(grad_ptr + offs, mask=valid & (~found), other=0.0)
-            else:
-                raw = tl.load(grad_ptr + offs, mask=valid, other=0.0)
+        if FOLD:
+            raw = tl.load(grad_ptr + offs, mask=valid, other=0.0)
 
         param = tl.load(param_ptr + offs, mask=write_mask, other=0.0)
         m = tl.load(m_ptr + offs, mask=write_mask, other=0.0)
@@ -326,7 +315,7 @@ if _HAS_TRITON:
 
         tl.store(m_ptr + offs, m_new, mask=write_mask)
         tl.store(v_ptr + offs, v_new, mask=write_mask)
-        if FOLD and PHASE != "inactive":
+        if FOLD:
             tl.store(grad_ptr + offs, raw * inv_interval,
                      mask=valid & (~found))
         param = param - lr * update
@@ -369,7 +358,6 @@ if _HAS_TRITON:
         BLOCK_SIZE: tl.constexpr, TABLE_DEPTH: tl.constexpr,
         LANE_DEPTH: tl.constexpr,
         APPLY_COEFF: tl.constexpr, FOLD: tl.constexpr,
-        PHASE: tl.constexpr = "all",
     ):
         """Table-bracketed merge-join (compact_search=table).
 
@@ -453,24 +441,14 @@ if _HAS_TRITON:
         inseg = la < q
         fidx = tl.load(idx_ptr + la, mask=inseg, other=-1)
         found = valid & inseg & (fidx == coords)
-        if PHASE == "inactive":
-            write_mask = valid & (~found)
-            grad = tl.zeros([BLOCK_SIZE], tl.float32)
-        else:
-            if PHASE == "selected":
-                write_mask = valid & found
-            else:
-                write_mask = valid
-            val = tl.load(val_ptr + la, mask=found, other=0.0)
-            grad = tl.where(found, val, 0.0)
-            if APPLY_COEFF:
-                grad = tl.where(found, grad * coeff, grad)
+        write_mask = valid
+        val = tl.load(val_ptr + la, mask=found, other=0.0)
+        grad = tl.where(found, val, 0.0)
+        if APPLY_COEFF:
+            grad = tl.where(found, grad * coeff, grad)
 
-        if FOLD and PHASE != "inactive":
-            if PHASE == "selected":
-                raw = tl.load(grad_ptr + offs, mask=valid & (~found), other=0.0)
-            else:
-                raw = tl.load(grad_ptr + offs, mask=valid, other=0.0)
+        if FOLD:
+            raw = tl.load(grad_ptr + offs, mask=valid, other=0.0)
 
         param = tl.load(param_ptr + offs, mask=write_mask, other=0.0)
         m = tl.load(m_ptr + offs, mask=write_mask, other=0.0)
@@ -484,7 +462,7 @@ if _HAS_TRITON:
 
         tl.store(m_ptr + offs, m_new, mask=write_mask)
         tl.store(v_ptr + offs, v_new, mask=write_mask)
-        if FOLD and PHASE != "inactive":
+        if FOLD:
             tl.store(grad_ptr + offs, raw * inv_interval,
                      mask=valid & (~found))
         param = param - lr * update
@@ -674,27 +652,18 @@ def adamw_grad_correct_compact(
     fold: bool = False,
     interval: float = 1.0,
     dir_table: Optional[torch.Tensor] = None,
-    phase: str = "all",
 ) -> None:
     """Compact-emission grad-correct on contiguous same-size 1-D buffers.
 
     Sparse step only (no score emission — compact values never carry the
     materialized score path). ``idx``/``values`` are the BUCKET-level sorted
     int32 indices and the communicated payload; ``rec_start`` is this
-    record's element offset inside the bucket. ``grad_buffer`` is read only
-    under ``fold`` (the accumulated residual at inactive coords). The clip
-    ``coeff`` multiplies the loaded values in-register; the communicated
-    positions of ``grad_buffer`` are NOT touched here — the pack kernel
-    zeroed them at grad_sync time (there is deliberately no clear knob).
-
-    ``phase="all"`` keeps the single-pass update. ``"inactive"`` updates
-    only coordinates outside idx with zero gradient; it may run while the
-    allreduce is pending because it reads idx/table but never values or the
-    grad buffer, and ignores coeff/fold/interval. ``"selected"`` updates
-    only coordinates in idx, after the allreduce and the true global clip
-    coeff are ready. Only this latter phase performs a requested residual
-    fold. Call the two phases exactly once each with the same frozen idx,
-    records, step and optimizer hyperparameters; do not also call "all".
+    record's element offset inside the bucket (a range-limited call passes
+    the sub-span's offset and buffers, so a dense range can cut a record).
+    ``grad_buffer`` is read only under ``fold`` (the accumulated residual at
+    inactive coords). The clip ``coeff`` multiplies the loaded values
+    in-register; the communicated positions of ``grad_buffer`` are NOT
+    touched here — the pack kernel zeroed them at grad_sync time.
 
     ``dir_table`` (compact_search=table) routes to the table-bracketed
     kernel; None keeps the plain full-depth bisection form. Both forms share
@@ -705,19 +674,12 @@ def adamw_grad_correct_compact(
     per-compilation FMA contraction only; the same binary reruns
     bitwise-stable (pinned by tests/test_kernels_gpu.py).
     """
-    if phase not in ("all", "inactive", "selected"):
-        raise ValueError(
-            "adamw_grad_correct_compact phase must be 'all', 'inactive' "
-            f"or 'selected' (got {phase!r})"
-        )
     if not idx.is_contiguous() or not values.is_contiguous():
         raise ValueError(
             "adamw_grad_correct_compact requires contiguous idx/values "
             "(the gather buffer slices are; a strided view would silently "
             "corrupt the merge-join)"
         )
-    if phase == "inactive":
-        coeff, fold, interval = 1.0, False, 1.0
     bias_correction1 = 1.0 - beta1 ** step
     bias_correction2 = 1.0 - beta2 ** step
     n_elements = param_buffer.numel()
@@ -747,27 +709,6 @@ def adamw_grad_correct_compact(
                            device=param_buffer.device)
         local = idx[lo:hi].long() - rec_start
         mask[local] = 1
-        if phase != "all":
-            write_mask = (mask == 0) if phase == "inactive" else (mask > 0)
-            # Advanced indexing isolates exactly this phase's state. The
-            # reference updates these copies; only the same coords commit.
-            param = param_buffer[write_mask]
-            m = exp_avg_buffer[write_mask]
-            v = exp_avg_sq_buffer[write_mask]
-            grad = (torch.zeros_like(param) if phase == "inactive"
-                    else values[lo:hi])
-            grad_correct_torch(
-                param, grad, m, v, lr, beta1, beta2, eps, weight_decay,
-                bias_correction1, bias_correction2,
-                torch.ones_like(grad, dtype=torch.uint8), None,
-                coeff=coeff,
-            )
-            param_buffer[write_mask] = param
-            exp_avg_buffer[write_mask] = m
-            exp_avg_sq_buffer[write_mask] = v
-            if fold:
-                grad_buffer[mask == 0] = grad_buffer[mask == 0] / interval
-            return
         # The single-pass fallback retains the masked reference's
         # scatter/clear semantics on the pack-cleared grad buffer.
         if hi > lo:
@@ -827,7 +768,6 @@ def adamw_grad_correct_compact(
             LANE_DEPTH=_BLOCK_SIZE.bit_length(),
             APPLY_COEFF=coeff != 1.0,
             FOLD=fold,
-            PHASE=phase,
         )
         return
     _grad_correct_compact_kernel[grid](
@@ -848,7 +788,6 @@ def adamw_grad_correct_compact(
         LANE_DEPTH=_BLOCK_SIZE.bit_length(),
         APPLY_COEFF=coeff != 1.0,
         FOLD=fold,
-        PHASE=phase,
     )
 
 
@@ -938,15 +877,11 @@ class SgaAdamW:
                 inactive_lr_scale=inactive_lr_scale if m is not None else 1.0,
             )
 
-    def _records_pass_compact(self, ctx, coeff=1.0, fold=False, interval=1.0,
-                              phase="all"):
+    def _records_pass_compact(self, ctx, coeff=1.0, fold=False, interval=1.0):
         """Consume compact values per frozen record without advancing steps."""
         for rec in ctx.records:
             bs = rec.bucket_state
             values = ctx.compact_values.get(id(bs))
-            if values is None and phase == "inactive":
-                # A fully communicated record has no inactive coordinates.
-                continue
             state = rec._state
             if len(state) == 0:
                 state["exp_avg"] = torch.zeros_like(rec.main_param.data)
@@ -988,7 +923,7 @@ class SgaAdamW:
                 eps=rec.eps, weight_decay=rec.weight_decay,
                 step=rec.step,
                 coeff=coeff, fold=fold, interval=interval,
-                dir_table=dir_table, phase=phase,
+                dir_table=dir_table,
             )
 
     @torch.no_grad()
@@ -1036,36 +971,65 @@ class SgaAdamW:
         )
 
     @torch.no_grad()
-    def sparse_inactive_step(self, ctx):
-        """Commit zero-gradient coordinates while compact allreduce is pending.
+    def sparse_range_step(self, ctx, bucket_state, dense_lo, dense_hi, coeff):
+        """Single-pass update of one bucket's records intersecting a range.
 
-        The caller freezes ctx.records (including steps/hyperparameters),
-        support and compact tensor views before this call, then passes the
-        same context to sparse_selected_step exactly once. No values,
-        apply_coeff or grad data are read, and no residual is folded here.
-        This method never refreshes records or advances optimizer steps.
+        The optimizer-overlap driver waits that range's contributing
+        allreduce events and supplies the coefficient (1.0 on a certified
+        c=1 step, or the range's ``c_r`` under ``clip_scope=block``). A
+        range can cut a record: the kernel runs on the record's sub-span
+        with the bucket-level (idx, values) and the sub-span's ``rec_start``,
+        so every coordinate is updated exactly once with its range's
+        coefficient. No record refresh, no step advance.
         """
         if ctx.phase != "sparse" or not ctx.compact_values:
-            raise ValueError("sparse_inactive_step requires a compact sparse context")
-        self._records_pass_compact(ctx, phase="inactive")
-
-    @torch.no_grad()
-    def sparse_selected_step(self, ctx):
-        """Finish the frozen sparse step after allreduce and global clipping.
-
-        ctx.apply_coeff must be the true global clip coefficient. Only
-        selected coordinates commit m/v/param; the residual fold retains
-        its post-allreduce timing. Records without compact values are
-        fully communicated and run their whole update here. Do not also
-        call sparse_step, refresh records or advance steps between phases.
-        """
-        if ctx.phase != "sparse" or not ctx.compact_values:
-            raise ValueError("sparse_selected_step requires a compact sparse context")
-        self._records_pass_compact(
-            ctx, coeff=float(ctx.apply_coeff),
-            fold=self.residual_mean and ctx.next_step_is_full,
-            interval=float(ctx.fold_window), phase="selected",
-        )
+            raise ValueError(
+                "sparse_range_step requires a compact sparse context")
+        fold = self.residual_mean and ctx.next_step_is_full
+        interval = float(ctx.fold_window)
+        coeff = float(coeff)
+        values = ctx.compact_values.get(id(bucket_state))
+        for rec in ctx.records:
+            if rec.bucket_state is not bucket_state:
+                continue
+            state = rec._state
+            if len(state) == 0:
+                state["exp_avg"] = torch.zeros_like(rec.main_param.data)
+                state["exp_avg_sq"] = torch.zeros_like(rec.main_param.data)
+            if values is None:
+                # Degenerate mask-less bucket: the whole-bucket fallback.
+                adamw_grad_correct(
+                    param_buffer=rec.main_param.data.view(-1),
+                    grad_buffer=rec.grad.data.view(-1),
+                    exp_avg_buffer=state["exp_avg"].view(-1),
+                    exp_avg_sq_buffer=state["exp_avg_sq"].view(-1),
+                    lr=rec.lr, beta1=rec.beta1, beta2=rec.beta2,
+                    eps=rec.eps, weight_decay=rec.weight_decay,
+                    step=rec.step, mask=None, emit_score=None,
+                )
+                continue
+            lo = max(rec.start, dense_lo)
+            hi = min(rec.end, dense_hi)
+            if hi <= lo:
+                continue
+            local = lo - rec.start
+            n = hi - lo
+            bucket = ctx.support.buckets[rec.bucket_state.support_index]
+            idx = bucket.idx
+            dir_table = (bucket.dir_table
+                         if (self.compact_search == "table"
+                             and _HAS_TRITON and idx.is_cuda) else None)
+            adamw_grad_correct_compact(
+                param_buffer=rec.main_param.data.view(-1)[local:local + n],
+                grad_buffer=rec.grad.data.view(-1)[local:local + n],
+                exp_avg_buffer=state["exp_avg"].view(-1)[local:local + n],
+                exp_avg_sq_buffer=state["exp_avg_sq"].view(-1)[local:local + n],
+                idx=idx, values=values, rec_start=lo,
+                lr=rec.lr, beta1=rec.beta1, beta2=rec.beta2,
+                eps=rec.eps, weight_decay=rec.weight_decay,
+                step=rec.step, coeff=coeff, fold=fold,
+                interval=interval, dir_table=dir_table,
+            )
 
     def reset(self, ctx, was_full: bool):
         """Sparse steps do no grad-buffer work here: writeback backends

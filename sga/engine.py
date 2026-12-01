@@ -53,6 +53,7 @@ whose RNG-freedom is asserted), and a full end-of-step clear. See
 """
 
 import json
+import math
 import os
 from functools import wraps
 
@@ -245,6 +246,11 @@ class SGAEngine:
         self._compact_values_step = None
         self._compact_handles = {}
         self._optimizer_overlap = False
+        self._clip_scope = cfg.sga_clip_scope
+        self._payload_sq = None          # certificate local sums (global scope)
+        self._step_avg = False           # average_in_collective of this step
+        self._certified_c1 = False
+        self.certified_c1_steps = 0
         self.optimizer_overlap_steps = 0
         self._poisoned = False
         self._overlap_messages = set()
@@ -454,6 +460,8 @@ class SGAEngine:
         if self._compact_values_step != step:
             self._compact_values = {}
             self._compact_handles = {}
+            self._payload_sq = None
+            self._certified_c1 = False
             self._optimizer_overlap = (not full and self._overlap_eligible(step))
             if self._optimizer_overlap:
                 self._install_export_guards()
@@ -466,6 +474,7 @@ class SGAEngine:
             return True
 
         avg = getattr(model_chunk.ddp_config, "average_in_collective", False)
+        self._step_avg = avg
         reduce_op = torch.distributed.ReduceOp.AVG if avg else torch.distributed.ReduceOp.SUM
         # the backend instance's RESOLVED emission (inherent_emission is
         # only the inherent default; torch_pipelined_index switches)
@@ -508,6 +517,18 @@ class SGAEngine:
             for bucket_key, bs in self._chunk_buckets(model_chunk):
                 support = self._active_support.buckets[bs.support_index]
                 factor = 1.0 if avg else bs.gradient_scaling_factor
+                if (self._optimizer_overlap and self._clip_scope == "global"
+                        and support.idx.numel()):
+                    # Certificate input: the local payload's squared norm,
+                    # read BEFORE the pack zeroes the selected dense
+                    # positions (and before the in-place allreduce
+                    # overwrites the compact buffer). The factor is the
+                    # payload scale actually sent; the bound's alpha below
+                    # accounts for SUM vs AVG.
+                    sel = bs.grad_data.index_select(0, support.idx)
+                    sq = torch.sum(sel.double().pow(2)) * (factor * factor)
+                    self._payload_sq = (sq if self._payload_sq is None
+                                        else self._payload_sq + sq)
                 out = self.backend.allreduce_sparse_deferred(
                     bs.grad_data, support, bs.dp_group, factor, reduce_op,
                     key=bucket_key)
@@ -522,6 +543,159 @@ class SGAEngine:
         finally:
             if not succeeded or not self._optimizer_overlap:
                 self.backend.join_pending()
+
+    def _bucket_record_groups(self, records):
+        """Records grouped by owning bucket, in first-appearance order."""
+        groups = {}
+        for rec in records:
+            groups.setdefault(id(rec.bucket_state), []).append(rec)
+        return [(recs[0].bucket_state, recs) for recs in groups.values()]
+
+    def _certify_c1(self, mp_opt):
+        """Certified c=1 for ``clip_scope=global``.
+
+        The exact global norm's upper bound is
+        ``alpha * sqrt(R * sum_r ||v_r||^2)`` (Cauchy-Schwarz over the R DP
+        payloads; alpha = 1 for SUM, 1/R for AVG). The local payload squares
+        were accumulated BEFORE the packs; one scalar SUM over the DP group
+        (the overlap path is DP-only) gives the total. ``bound + 1e-6 <=
+        clip`` is exactly the condition under which the joined global path
+        would leave the coefficient at 1 (``clip/(norm+1e-6) >= 1``); the
+        relative 2**-20 margin covers the bound's fp32 reduction rounding.
+        A MIN vote keeps every rank on the same calendar.
+        """
+        clip_grad = getattr(mp_opt.config, "clip_grad", 0.0)
+        if clip_grad <= 0.0:
+            return True
+        total = self._payload_sq
+        if total is None:
+            return False    # no compact payload (or no sync): cannot certify
+        group = self._dp_cp_group()
+        world = 1
+        if (group is not None and torch.distributed.is_initialized()
+                and torch.distributed.get_world_size(group) > 1):
+            world = torch.distributed.get_world_size(group)
+            torch.distributed.all_reduce(
+                total, op=torch.distributed.ReduceOp.SUM, group=group)
+        alpha = (1.0 / world) if self._step_avg else 1.0
+        bound = alpha * math.sqrt(float(total.item()) * world)
+        bound *= (1.0 + 2.0 ** -20)
+        certified = int(bound + 1.0e-6 <= clip_grad)
+        if world > 1:
+            flag = torch.tensor([certified], dtype=torch.int32,
+                                device=total.device)
+            torch.distributed.all_reduce(
+                flag, op=torch.distributed.ReduceOp.MIN, group=group)
+            certified = int(flag.item())
+        if certified:
+            self.certified_c1_steps += 1
+            self._overlap_log(
+                "certified-c1",
+                "sga_clip_scope=global: certified c=1 "
+                f"(bound={bound:.6g} <= clip={clip_grad:.6g})")
+        else:
+            self._overlap_log(
+                "certificate-failed",
+                "sga_clip_scope=global: certificate failed "
+                f"(bound={bound:.6g} > clip={clip_grad:.6g})")
+        return bool(certified)
+
+    @staticmethod
+    def _range_norm_sq(values):
+        norm_sq = torch.zeros((), dtype=torch.float32, device=values.device)
+        compact_norm_sq_contribution(values, norm_sq)
+        return norm_sq
+
+    @staticmethod
+    def _accum_norm(total_sq, norm_sq):
+        return norm_sq if total_sq is None else total_sq + norm_sq
+
+    @staticmethod
+    def _block_coeff(norm_sq, clip_grad):
+        norm = float(norm_sq.sqrt().item())
+        coeff = clip_grad / (norm + 1.0e-6)
+        return coeff if coeff < 1.0 else 1.0
+
+    def _per_range_update(self, ctx, mp_opt):
+        """Slice-wise per-range updates inside each bucket.
+
+        ``clip_scope=block``: c_r = clip/(||V_r||+eps) from that range's
+        compact values. ``clip_scope=global``: the caller certified c=1, so
+        every range uses 1.0. A range's contributing allreduce events are
+        waited on the consumer stream, and a later range's allreduce stays
+        in flight while this range's kernels run. Degenerate bounds/ranges
+        (empty selection, empty slice/range) fall back to one whole-bucket
+        update for that bucket. Returns the true global norm (logging /
+        force-full), finalized with the same stats allreduce + DP bitwise
+        fix as the joined clip service.
+        """
+        clip_grad = getattr(mp_opt.config, "clip_grad", 0.0)
+        total_norm_sq = None
+        cur = (torch.cuda.current_stream()
+               if torch.cuda.is_available() else None)
+        for bs, _recs in self._bucket_record_groups(ctx.records):
+            values = ctx.compact_values.get(id(bs))
+            handle = self._compact_handles.get(id(bs))
+            bucket_numel = bs.grad_data.numel()
+            ranges = ()
+            if (handle is not None and values is not None
+                    and values.numel() > 0):
+                try:
+                    ranges = handle.ranges
+                except ValueError as error:
+                    text = str(error)
+                    if ("at least one selected" not in text
+                            and "empty or unaligned" not in text):
+                        raise
+                    ranges = ()
+            if not ranges:
+                # Joined whole-bucket fallback (empty selection / degenerate
+                # slices): one coefficient for the bucket, one dense span.
+                if handle is not None:
+                    handle.join()
+                coeff = 1.0
+                if values is not None and values.numel() > 0:
+                    norm_sq = self._range_norm_sq(values)
+                    total_norm_sq = self._accum_norm(total_norm_sq, norm_sq)
+                    if self._clip_scope == "block" and clip_grad > 0.0:
+                        coeff = self._block_coeff(norm_sq, clip_grad)
+                self.opt.sparse_range_step(ctx, bs, 0, bucket_numel, coeff)
+                continue
+            for aligned in ranges:
+                if cur is not None:
+                    for p in aligned.wait_slices:
+                        event = handle.ar_done[p]
+                        if event is not None:
+                            cur.wait_event(event)
+                coeff = 1.0
+                if (self._clip_scope == "block" and clip_grad > 0.0
+                        and aligned.hi > aligned.lo):
+                    range_sq = self._range_norm_sq(
+                        values[aligned.lo:aligned.hi])
+                    coeff = self._block_coeff(range_sq, clip_grad)
+                self.opt.sparse_range_step(
+                    ctx, bs, aligned.dense_lo, aligned.dense_hi, coeff)
+            # The logged norm keeps the joined service's whole-bucket
+            # deterministic reduction (a sum of range partials is
+            # ULP-different).
+            if values is not None and values.numel() > 0:
+                norm_sq = self._range_norm_sq(values)
+                total_norm_sq = self._accum_norm(total_norm_sq, norm_sq)
+            if handle is not None:
+                handle.join()
+        grad_norm = 0.0
+        if total_norm_sq is not None:
+            stats_group = self._stats_group(mp_opt)
+            if (stats_group is not None
+                    and torch.distributed.is_initialized()
+                    and torch.distributed.get_world_size(stats_group) > 1):
+                torch.distributed.all_reduce(
+                    total_norm_sq, op=torch.distributed.ReduceOp.SUM,
+                    group=stats_group)
+            self._dp_bitwise_fix(total_norm_sq)
+            grad_norm = float(total_norm_sq.sqrt().item())
+        self.backend.join_pending()
+        return grad_norm
 
     def _chunk_buckets(self, model_chunk):
         """(persistent key, BucketState) for the chunk's buckets."""
@@ -598,6 +772,7 @@ class SGAEngine:
             return (False, None, None)
 
         overlap_ctx = None
+        per_range_update = False
         if self._optimizer_overlap:
             self._validate_overlap_aliases(mp_opt, prepared=True)
             # Refresh initializes state and advances the shared step: every
@@ -610,70 +785,113 @@ class SGAEngine:
                 fold_window=self._cycle.fold_window,
                 next_step_is_full=self._cycle.is_full(step + 1),
                 apply_coeff=1.0, compact_values=self._compact_values)
-            self.opt.sparse_inactive_step(overlap_ctx)
+            certified = (self._clip_scope == "global"
+                         and self._certify_c1(mp_opt))
+            self._certified_c1 = certified
+            per_range_update = (self._clip_scope == "block") or certified
+            if not per_range_update:
+                # Global clip without the c=1 certificate: the true
+                # coefficient needs every allreduce, so join now and run
+                # the joined global-clip path below.
+                self.backend.join_pending()
+                overlap_ctx = None
+                self._overlap_log(
+                    "certificate-fallback",
+                    "sga_clip_scope=global: certificate failed, joined "
+                    "global clip (communication overlap only)")
+        elif not was_full and self._clip_scope == "block":
+            # Block clip is a performance mode: it has no joined form
+            # (a joined per-block pass would keep the altered numerics
+            # without the overlap that motivates them).
 
-        # 2. masked clip (single shared service; unconditional DP-bitwise fix).
-        # Sparse steps get the coeff back for grad_correct's fused multiply
-        # instead of an in-place masked-scale pass here.
-        grad_norm, sparse_coeff = self._masked_clip_grad_norm(
-            mp_opt, was_full, step)
+            raise SGAEngineError(
+                "sga_clip_scope=block requires the optimizer overlap "
+                "(concurrent compact twin pair + the canonical wrapper / "
+                "timers / tail-consumer gates); eligibility failed — see "
+                "the rank-0 diagnostic. Use sga_clip_scope=global for the "
+                "joined fallback.")
 
-        # 3. num_zeros BEFORE the optimizer template (its full step
-        # overwrites main grads with the materialized score). Compact-
-        # emission sparse steps report the PACKED view (zeroed
-        # communicated coords read as zeros) — the writeback-view
-        # correction scan is waived so the diagnostic costs the same on
-        # every emission mode (see _count_zeros).
-        num_zeros = self._count_zeros(mp_opt) if self._log_num_zeros_flag() else None
+        if (per_range_update and self._trace is not None and step is not None
+                and any(self._trace.wants(step))):
+            raise SGAEngineError(
+                "sga_clip_scope=block is incompatible with trace dumps on "
+                "this step (the dump slot needs one uniform post-clip view; "
+                "use sga_clip_scope=global for replay/trace runs)")
 
-        # 3b. trace dump slot (frozen slot: AFTER count_zeros, BEFORE the
-        #     optimizer rewrites main_param.grad — the post-unscale post-clip
-        #     view the offline replay consumes; grad_norm is this step's own
-        #     clip). Compact-emission sparse steps rebuild the full-layout
-        #     view IN PLACE for the dump window (the clip service already
-        #     scaled the values), then restore the buffer-state invariant
-        #     (selected coords zero) before grad_correct — dump steps only.
-        rebuilt = None
-        if (self._trace is not None and not was_full and self._compact_values
-                and step is not None and any(self._trace.wants(step))):
-            rebuilt = self._rebuild_full_views()
-        try:
-            if self._trace is not None:
-                self._trace.maybe_dump(self, mp_opt, step, grad_norm)
-        finally:
-            # Exception-safe: a dump I/O failure must not leave the
-            # scattered values in the grad buffer (the selected-coords-
-            # zero invariant is step-scoped state) — restore first, then
-            # let the original error propagate.
-            if rebuilt:
-                self._restore_compact_invariant(rebuilt)
-
-        # 4. The optimizer template owns the entire inner step.
-        records = (overlap_ctx.records if overlap_ctx is not None
-                   else self._refresh_records(mp_opt))
-        next_full = self._cycle.is_full(step + 1)
-        opt_ctx = OptContext(
-            records=records,
-            phase="full" if was_full else "sparse",
-            support=self._active_support,
-            bucket_states=self._bucket_states,
-            fold_window=self._cycle.fold_window,
-            next_step_is_full=next_full,
-            apply_coeff=1.0 if was_full else sparse_coeff,
-            compact_values=(self._compact_values
-                            if (not was_full and self._compact_values)
-                            else None),
-        )
-        if was_full:
-            self.opt.full_step(opt_ctx)
-        elif overlap_ctx is not None:
-            overlap_ctx.apply_coeff = sparse_coeff
-            self.opt.sparse_selected_step(overlap_ctx)
-            self.backend.join_pending()
-            self.optimizer_overlap_steps += 1
-            self._overlap_log("active", "optimizer overlap active (two-phase AdamW)")
+        if per_range_update:
+            # 3. num_zeros BEFORE the optimizer template (its full step
+            # overwrites main grads with the materialized score).
+            num_zeros = (self._count_zeros(mp_opt)
+                         if self._log_num_zeros_flag() else None)
+            grad_norm = self._per_range_update(overlap_ctx, mp_opt)
+            opt_ctx = overlap_ctx
+            if self._optimizer_overlap:
+                self.optimizer_overlap_steps += 1
+                what = ("certified c=1" if self._certified_c1
+                        else "per-block clip")
+                self._overlap_log(
+                    "active", f"optimizer overlap active ({what})")
         else:
-            self.opt.sparse_step(opt_ctx)
+            # 2. masked clip (single shared service; unconditional
+            # DP-bitwise fix). Sparse steps get the coeff back for
+            # grad_correct's fused multiply instead of an in-place
+            # masked-scale pass here.
+            grad_norm, sparse_coeff = self._masked_clip_grad_norm(
+                mp_opt, was_full, step)
+
+            # 3. num_zeros BEFORE the optimizer template (its full step
+            # overwrites main grads with the materialized score). Compact-
+            # emission sparse steps report the PACKED view (zeroed
+            # communicated coords read as zeros) — the writeback-view
+            # correction scan is waived so the diagnostic costs the same on
+            # every emission mode (see _count_zeros).
+            num_zeros = (self._count_zeros(mp_opt)
+                         if self._log_num_zeros_flag() else None)
+
+            # 3b. trace dump slot (frozen slot: AFTER count_zeros, BEFORE the
+            #     optimizer rewrites main_param.grad — the post-unscale
+            #     post-clip view the offline replay consumes; grad_norm is
+            #     this step's own clip). Compact-emission sparse steps
+            #     rebuild the full-layout view IN PLACE for the dump window
+            #     (the clip service already scaled the values), then restore
+            #     the buffer-state invariant (selected coords zero) before
+            #     grad_correct — dump steps only.
+            rebuilt = None
+            if (self._trace is not None and not was_full
+                    and self._compact_values and step is not None
+                    and any(self._trace.wants(step))):
+                rebuilt = self._rebuild_full_views()
+            try:
+                if self._trace is not None:
+                    self._trace.maybe_dump(self, mp_opt, step, grad_norm)
+            finally:
+                # Exception-safe: a dump I/O failure must not leave the
+                # scattered values in the grad buffer (the selected-coords-
+                # zero invariant is step-scoped state) — restore first, then
+                # let the original error propagate.
+                if rebuilt:
+                    self._restore_compact_invariant(rebuilt)
+
+            # 4. The optimizer template owns the entire inner step.
+            records = (overlap_ctx.records if overlap_ctx is not None
+                       else self._refresh_records(mp_opt))
+            next_full = self._cycle.is_full(step + 1)
+            opt_ctx = OptContext(
+                records=records,
+                phase="full" if was_full else "sparse",
+                support=self._active_support,
+                bucket_states=self._bucket_states,
+                fold_window=self._cycle.fold_window,
+                next_step_is_full=next_full,
+                apply_coeff=1.0 if was_full else sparse_coeff,
+                compact_values=(self._compact_values
+                                if (not was_full and self._compact_values)
+                                else None),
+            )
+            if was_full:
+                self.opt.full_step(opt_ctx)
+            else:
+                self.opt.sparse_step(opt_ctx)
 
         # 5. copy main -> model.
         mp_opt._copy_main_params_to_model_params()
@@ -1129,9 +1347,15 @@ class SGAEngine:
                   or getattr(mp._copy_model_grads_to_main_grads, "__func__", None)
                   is not Float16OptimizerWithFloat16Params._copy_model_grads_to_main_grads):
                 reason = "scaler/stub/unknown prepare wrapper"
-            elif not all(callable(getattr(self.opt, name, None)) for name in
-                         ("sparse_inactive_step", "sparse_selected_step")):
-                reason = "optimizer has no two-phase compact capability"
+            elif not callable(getattr(self.opt, "sparse_range_step", None)):
+                reason = "optimizer has no per-range compact capability"
+            elif any(getattr(bs, "active_mask_u8", None) is None
+                     for bs in self._bucket_states):
+                # The certificate's payload bound and the per-block
+                # coefficients both read compact values; a mask-less bucket
+                # has none, so the overlap path would silently omit its
+                # gradient from the clip decision.
+                reason = "mask-less bucket (no compact payload to clip)"
             elif backend_timer.active():
                 reason = "backend timer synchronizes communication"
             elif getattr(args, "timing_log_level", None) != 0:
