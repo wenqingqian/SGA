@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for the fused single-pass streaming engine (sga.replay_fused).
+"""Unit tests for the fused single-pass streaming engine (sga.replay.fused).
 
 Run from anywhere (world=1 and world=2 both work on CPU; gloo over
 localhost carries the tiny control-plane exchanges):
@@ -109,7 +109,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from sga import replay as soa
-from sga import replay_fused
+from sga.replay import fused
 from test_replay_cycle import reference_cycle
 
 # runners may export REPLAY_S0_PROFILE globally for their GPU arms; the
@@ -127,7 +127,7 @@ from test_replay_cycle import reference_cycle
 if __name__ != "__mp_main__":
     if "REPLAY_S0_PROFILE" in os.environ:
         del os.environ["REPLAY_S0_PROFILE"]
-        replay_fused._S0_PROFILE = False
+        fused._S0_PROFILE = False
     if "REPLAY_FUSED_FRONT_SORT" in os.environ:
         del os.environ["REPLAY_FUSED_FRONT_SORT"]
     # same suite-immunity rationale as REPLAY_FUSED_FRONT_SORT above
@@ -255,7 +255,7 @@ def test_scan_dtype_guards():
         for case in worker_cases:
             cfg = {"seed": 1234, "device": "cpu", **case}
             try:
-                replay_fused._worker(
+                fused._worker(
                     0, 1, cfg, 0, os.path.join(td, "frag.pt"))
             except ValueError as e:
                 assert "fp64 is reserved for --self-check" in str(e), e
@@ -731,7 +731,7 @@ def _env_comms_worker(rank, world, port, per_node, expected_sum):
     only succeed through the inherited env path."""
     glob, local = rank, rank % per_node
     os.environ["SGA_GLOBAL_RANK"] = str(glob)
-    c = replay_fused.Comms(local, world, port)
+    c = fused.Comms(local, world, port)
     assert (c.rank, c.global_rank, c.world) == (local, glob, world), \
         (c.rank, c.global_rank, c.world, local, glob, world)
     assert c.sum_f64([float(glob) + 0.5]) == [expected_sum]
@@ -748,7 +748,7 @@ def _with_rendezvous_env(fn):
     saved = {k: os.environ.get(k) for k in keys}
     try:
         os.environ["SGA_MASTER_ADDR"] = "127.0.0.1"
-        os.environ["SGA_MASTER_PORT"] = str(replay_fused._free_port())
+        os.environ["SGA_MASTER_PORT"] = str(fused._free_port())
         fn()
     finally:
         for k in keys:
@@ -791,7 +791,7 @@ def test_comms_env_errors():
             os.environ.pop(k, None)
         os.environ["SGA_GLOBAL_RANK"] = "1"
         try:
-            replay_fused.Comms(0, 1, 0)
+            fused.Comms(0, 1, 0)
         except ValueError as e:
             assert "SGA_MASTER_ADDR" in str(e), str(e)
         else:
@@ -800,7 +800,7 @@ def test_comms_env_errors():
         del os.environ["SGA_GLOBAL_RANK"]
         os.environ["SGA_MASTER_ADDR"] = "127.0.0.1"
         try:
-            replay_fused.Comms(0, 1, 0)
+            fused.Comms(0, 1, 0)
         except ValueError as e:
             assert "SGA_MASTER_PORT" in str(e), str(e)
         else:
@@ -980,10 +980,10 @@ def test_gprefetcher_pinned_buffers():
         t0, W = _build_fixture(td)[0:2]
         catalog, names, offsets, N, state_files, g_files = \
             soa.discover_trace(td)
-        sp = replay_fused.ShardParams(names, catalog,
+        sp = fused.ShardParams(names, catalog,
                                       {**BASE_META, "step": t0}, 0, N)
         window_steps = soa.window_steps_for(g_files, t0, W)
-        pre = replay_fused.GPrefetcher(g_files, window_steps, sp, False,
+        pre = fused.GPrefetcher(g_files, window_steps, sp, False,
                                        pin=True)
         # one generator only: each __iter__() call restarts q.get() from
         # scratch, but the producer emits exactly len(window_steps) items —
@@ -1024,7 +1024,7 @@ def test_pread_trace_index():
         }
         meta = {"step": 7, "lr": [1e-5], "clip_grad": 0.5}
         torch.save({"payload": payload, "meta": meta}, path)
-        got_meta, stubs, offs = replay_fused._pt_index(path)
+        got_meta, stubs, offs = fused._pt_index(path)
         assert got_meta == meta
         truth = torch.load(path, map_location="cpu", weights_only=False)
         assert set(stubs) == set(payload)
@@ -1050,13 +1050,13 @@ def test_pread_trace_index():
         nc_path = os.path.join(td, "nc.pt")
         torch.save({"payload": {"nc": torch.randn(8, 9).t()},
                     "meta": {}}, nc_path)
-        _m, nc_stubs, _o = replay_fused._pt_index(nc_path)
+        _m, nc_stubs, _o = fused._pt_index(nc_path)
         assert not nc_stubs["nc"].contiguous()
         fk_path = os.path.join(td, "fk.pt")
         torch.save({"payload": {"x": torch.randn(4)}, "meta": {},
                     "foreign": _ForeignPayload()}, fk_path)
         try:
-            replay_fused._pt_index(fk_path)
+            fused._pt_index(fk_path)
         except pickle.UnpicklingError as e:
             assert "unexpected" in str(e), str(e)
         else:
@@ -1079,11 +1079,11 @@ def test_pread_prefetch_bitwise():
                 soa.discover_trace(td)
             window_steps = soa.window_steps_for(g_files, t0, W)
             for lo, hi in ((0, N), (N // 3, 2 * N // 3)):
-                sp = replay_fused.ShardParams(
+                sp = fused.ShardParams(
                     names, catalog, {**BASE_META, "step": t0}, lo, hi)
                 arms = {}
                 for mode in ("mmap", "pread"):
-                    pre = replay_fused.GPrefetcher(
+                    pre = fused.GPrefetcher(
                         g_files, window_steps, sp, upcast, read_mode=mode)
                     arms[mode] = [(gs, gm, {k: v.clone()
                                             for k, v in local.items()})
@@ -1098,11 +1098,11 @@ def test_pread_prefetch_bitwise():
                         assert torch.equal(la[k], lb[k]), \
                             (payload_dtype, lo, k)
             if torch.cuda.is_available():
-                sp = replay_fused.ShardParams(
+                sp = fused.ShardParams(
                     names, catalog, {**BASE_META, "step": t0}, 0, N)
                 pinned = {}
                 for mode in ("mmap", "pread"):
-                    pre = replay_fused.GPrefetcher(
+                    pre = fused.GPrefetcher(
                         g_files, window_steps, sp, upcast, pin=True,
                         read_mode=mode)
                     pinned[mode] = [{k: v for k, v in local.items()}
@@ -1162,22 +1162,22 @@ def test_gprefetcher_index_cache_shared_across_groups():
         t0, W = _build_fixture(td)[0:2]
         catalog, names, offsets, N, state_files, g_files = \
             soa.discover_trace(td)
-        sp = replay_fused.ShardParams(names, catalog,
+        sp = fused.ShardParams(names, catalog,
                                       {**BASE_META, "step": t0}, 0, N)
         window_steps = soa.window_steps_for(g_files, t0, W)
         calls = []
-        real_index = replay_fused._pt_index
+        real_index = fused._pt_index
 
         def counting_index(path):
             calls.append(path)
             return real_index(path)
 
-        replay_fused._pt_index = counting_index
+        fused._pt_index = counting_index
         try:
             index_cache = {}
             runs = []
             for _ in range(2):
-                pre = replay_fused.GPrefetcher(
+                pre = fused.GPrefetcher(
                     g_files, window_steps, sp, False,
                     index_cache=index_cache, read_mode="pread")
                 runs.append([(gs, dict(gm),
@@ -1185,14 +1185,14 @@ def test_gprefetcher_index_cache_shared_across_groups():
                              for gs, gm, local in pre])
             assert calls == [g_files[s] for s in window_steps], calls
             calls.clear()
-            pre = replay_fused.GPrefetcher(g_files, window_steps, sp, False,
+            pre = fused.GPrefetcher(g_files, window_steps, sp, False,
                                            read_mode="pread")
             fallback = [(gs, dict(gm),
                          {k: v.clone() for k, v in local.items()})
                         for gs, gm, local in pre]
             assert len(calls) == W, calls
         finally:
-            replay_fused._pt_index = real_index
+            fused._pt_index = real_index
         for a, b in zip(runs[0], runs[1]):
             assert a[0] == b[0] and a[1] == b[1]
             assert set(a[2]) == set(b[2])
@@ -1218,7 +1218,7 @@ def test_pread_pipeline_lifecycle():
         t0, W = _build_fixture(td)[0:2]
         catalog, names, offsets, N, state_files, g_files = \
             soa.discover_trace(td)
-        sp = replay_fused.ShardParams(names, catalog,
+        sp = fused.ShardParams(names, catalog,
                                       {**BASE_META, "step": t0}, 0, N)
         window_steps = soa.window_steps_for(g_files, t0, W)
         made = []
@@ -1231,7 +1231,7 @@ def test_pread_pipeline_lifecycle():
 
         threading.Thread = rec_thread
         try:
-            pre = replay_fused.GPrefetcher(g_files, window_steps, sp, False,
+            pre = fused.GPrefetcher(g_files, window_steps, sp, False,
                                            depth=1, read_mode="pread")
         finally:
             threading.Thread = real_thread
@@ -1260,7 +1260,7 @@ def test_pread_failure_injection():
         t0, W = _build_fixture(td)[0:2]
         catalog, names, offsets, N, state_files, g_files = \
             soa.discover_trace(td)
-        sp = replay_fused.ShardParams(names, catalog,
+        sp = fused.ShardParams(names, catalog,
                                       {**BASE_META, "step": t0}, 0, N)
         window_steps = soa.window_steps_for(g_files, t0, W)
 
@@ -1289,7 +1289,7 @@ def test_pread_failure_injection():
         try:
             _expect_consumer_failure(
                 OSError, "short pread",
-                lambda: replay_fused.GPrefetcher(
+                lambda: fused.GPrefetcher(
                     g_files, window_steps, sp, False, read_mode="pread"))
         finally:
             os.preadv = real_preadv
@@ -1312,7 +1312,7 @@ def test_pread_failure_injection():
         try:
             _expect_consumer_failure(
                 ValueError, "bad local header sig",
-                lambda: replay_fused.GPrefetcher(
+                lambda: fused.GPrefetcher(
                     g_files, window_steps, sp, False, read_mode="pread"))
         finally:
             with open(path, "r+b") as f:
@@ -1330,7 +1330,7 @@ def test_pread_failure_injection():
         try:
             _expect_consumer_failure(
                 ValueError, "simulated upcast failure",
-                lambda: replay_fused.GPrefetcher(
+                lambda: fused.GPrefetcher(
                     g_files, window_steps, sp, False, depth=W + 1,
                     read_mode="pread"))
         finally:
@@ -1351,7 +1351,7 @@ def test_pread_guards_through_prefetcher():
         t0, W = _build_fixture(td)[0:2]
         catalog, names, offsets, N, state_files, g_files = \
             soa.discover_trace(td)
-        sp = replay_fused.ShardParams(names, catalog,
+        sp = fused.ShardParams(names, catalog,
                                       {**BASE_META, "step": t0}, 0, N)
         window_steps = soa.window_steps_for(g_files, t0, W)
 
@@ -1378,18 +1378,18 @@ def test_pread_guards_through_prefetcher():
             torch.save({"payload": {}, "meta": {"step": t0}},
                        os.path.join(td2, f"step_{t0:06d}_state.pt"))
             cat2, names2, _off2, n2, _sf2, gf2 = soa.discover_trace(td2)
-            sp_nc = replay_fused.ShardParams(
+            sp_nc = fused.ShardParams(
                 names2, cat2, {**BASE_META, "step": t0}, 0, n2)
             _expect_guard(
                 "non-contiguous",
-                lambda: replay_fused.GPrefetcher(
+                lambda: fused.GPrefetcher(
                     gf2, soa.window_steps_for(gf2, t0, 1), sp_nc, False,
                     read_mode="pread"))
 
         # (b) record-too-short guard: the catalog claims one element less
         # per storage record than the payload stores (a corrupt/stale
         # catalog — honest torch.save output can never produce this)
-        real_index = replay_fused._pt_index
+        real_index = fused._pt_index
 
         def short_record(path):
             meta, stubs, offs = real_index(path)
@@ -1398,36 +1398,36 @@ def test_pread_guards_through_prefetcher():
                 offs[key] = (data_off, rec_bytes - 4)
             return meta, stubs, offs
 
-        replay_fused._pt_index = short_record
+        fused._pt_index = short_record
         try:
             _expect_guard(
                 "too short",
-                lambda: replay_fused.GPrefetcher(
+                lambda: fused.GPrefetcher(
                     g_files, window_steps, sp, False, read_mode="pread"))
         finally:
-            replay_fused._pt_index = real_index
+            fused._pt_index = real_index
 
         # (c) slice-extent guard: an entry whose [p_off, p_off + n) window
         # outruns the payload record — in-repo ShardParams construction
         # cannot produce this, so the stale catalog is built by hand and
         # the guard is the loud backstop (pread would otherwise read the
         # adjacent record's bytes where the mmap arm silently clamps)
-        sp_wide = replay_fused.ShardParams(names, catalog,
+        sp_wide = fused.ShardParams(names, catalog,
                                            {**BASE_META, "step": t0}, 0, N)
         sp_wide.entries[0]["n"] += 1
         _expect_guard(
             "outruns storage record",
-            lambda: replay_fused.GPrefetcher(
+            lambda: fused.GPrefetcher(
                 g_files, window_steps, sp_wide, False, read_mode="pread"))
 
         with tempfile.TemporaryDirectory() as td3:
             _build_fixture(td3, payload_dtype=torch.bfloat16)
             cat3, names3, _off3, n3, _sf3, gf3 = soa.discover_trace(td3)
-            sp_bf = replay_fused.ShardParams(
+            sp_bf = fused.ShardParams(
                 names3, cat3, {**BASE_META, "step": t0}, 0, n3)
             ws3 = soa.window_steps_for(gf3, t0, W)
             for mode in ("mmap", "pread"):
-                pre = replay_fused.GPrefetcher(gf3, ws3, sp_bf, False,
+                pre = fused.GPrefetcher(gf3, ws3, sp_bf, False,
                                                read_mode=mode)
                 try:
                     next(iter(pre))
@@ -1548,15 +1548,15 @@ def test_stable_order_desc_adversarial():
         print("SKIP test_stable_order_desc_adversarial (no CUDA)")
         return
     for name, v in _adv_sort_vectors().items():
-        cpu_order = replay_fused._stable_order_desc(v, None)
-        gpu_order = replay_fused._stable_order_desc(v, "cuda:0")
+        cpu_order = fused._stable_order_desc(v, None)
+        gpu_order = fused._stable_order_desc(v, "cuda:0")
         assert torch.equal(cpu_order, gpu_order), \
             f"permutation diverged on {name}"
         # guard forced to refuse → loud CPU fallback, still the same order
         real_get = torch.cuda.mem_get_info
         torch.cuda.mem_get_info = lambda *a, **k: (0, 1)
         try:
-            fb_order = replay_fused._stable_order_desc(v, "cuda:0")
+            fb_order = fused._stable_order_desc(v, "cuda:0")
         finally:
             torch.cuda.mem_get_info = real_get
         assert torch.equal(fb_order, cpu_order), \
@@ -1581,12 +1581,12 @@ def test_ranking_idcg_device_bitwise():
         sc = torch.randint(0, 32, (n,), generator=g).float() / 4.0
         lsel = torch.rand(n, generator=g) < 0.3
         parts = [lb[: n // 2], lb[n // 2:]]
-        idcg_cpu = replay_fused._idcg_of_parts(parts)
-        idcg_dev = replay_fused._idcg_of_parts(parts, dev="cuda:0")
+        idcg_cpu = fused._idcg_of_parts(parts)
+        idcg_dev = fused._idcg_of_parts(parts, dev="cuda:0")
         assert idcg_cpu == idcg_dev, f"idcg moved a bit on {name}"
-        m_cpu = replay_fused._fused_ranking(
+        m_cpu = fused._fused_ranking(
             sc, lb, [lsel], k, float(sc.sum()), float(lb.sum()), idcg_cpu)
-        m_dev = replay_fused._fused_ranking(
+        m_dev = fused._fused_ranking(
             sc, lb, [lsel], k, float(sc.sum()), float(lb.sum()), idcg_cpu,
             dev="cuda:0")
         assert m_cpu == m_dev, f"ranking moved a bit on {name}"
@@ -1604,12 +1604,12 @@ def test_ranking_idcg_device_bitwise():
     lsel = torch.rand(n, generator=g) < 0.3
     k = n
     parts = [lb[: n // 2], lb[n // 2:]]
-    idcg_cpu = replay_fused._idcg_of_parts(parts)
-    idcg_dev = replay_fused._idcg_of_parts(parts, dev="cuda:0")
+    idcg_cpu = fused._idcg_of_parts(parts)
+    idcg_dev = fused._idcg_of_parts(parts, dev="cuda:0")
     assert idcg_cpu == idcg_dev, "idcg moved a bit on label_neg_zero"
-    m_cpu = replay_fused._fused_ranking(
+    m_cpu = fused._fused_ranking(
         sc, lb, [lsel], k, float(sc.sum()), float(lb.sum()), idcg_cpu)
-    m_dev = replay_fused._fused_ranking(
+    m_dev = fused._fused_ranking(
         sc, lb, [lsel], k, float(sc.sum()), float(lb.sum()), idcg_cpu,
         dev="cuda:0")
     assert m_cpu == m_dev, "ranking moved a bit on label_neg_zero"
@@ -1637,12 +1637,12 @@ def test_fused_sort_device_bitwise():
             calls["n"] += 1
             return False
 
-        real_guard = replay_fused._device_ok_for_sort
-        replay_fused._device_ok_for_sort = refusing_guard
+        real_guard = fused._device_ok_for_sort
+        fused._device_ok_for_sort = refusing_guard
         try:
             fb = _run(_base_args(td, cache, t0, common))
         finally:
-            replay_fused._device_ok_for_sort = real_guard
+            fused._device_ok_for_sort = real_guard
         assert calls["n"] > 0, "guard never consulted — patch did not engage"
         for rep in (base, fb):
             rep["branch_results"][str(t0)]["replay"].pop("dense_cache_hit")
@@ -1679,15 +1679,15 @@ def test_sort_oom_fallback_loud_cpu():
         return real_sort(t, *a, **k)
 
     v = _adv_sort_vectors()["tie_blocks"]
-    expected_order = replay_fused._stable_order_desc(v, None)
-    expected_idcg = replay_fused._idcg_of_parts([v], dev=None)
+    expected_order = fused._stable_order_desc(v, None)
+    expected_idcg = fused._idcg_of_parts([v], dev=None)
     try:
         torch.argsort = oom_argsort
         torch.sort = oom_sort
         buf = io.StringIO()
         with redirect_stdout(buf):
-            fb_order = replay_fused._stable_order_desc(v, "cuda:0")
-            fb_idcg = replay_fused._idcg_of_parts([v], dev="cuda:0")
+            fb_order = fused._stable_order_desc(v, "cuda:0")
+            fb_idcg = fused._idcg_of_parts([v], dev="cuda:0")
     finally:
         torch.argsort, torch.sort = real_argsort, real_sort
     assert calls.count("dev_argsort") == 1 and \
@@ -1725,7 +1725,7 @@ def test_sort_guard_empty_cache_before_measure():
     try:
         torch.cuda.empty_cache = rec_empty_cache
         torch.cuda.mem_get_info = rec_mem_get_info
-        replay_fused._device_ok_for_sort(1, "cuda:0")
+        fused._device_ok_for_sort(1, "cuda:0")
     finally:
         torch.cuda.empty_cache = real_empty
         torch.cuda.mem_get_info = real_get
@@ -1742,8 +1742,8 @@ def test_front_sort_env_killswitch():
         print("SKIP test_front_sort_env_killswitch (no CUDA)")
         return
     old_env = os.environ.get("REPLAY_FUSED_FRONT_SORT")
-    old_gate = replay_fused._S0_PROFILE
-    replay_fused._S0_PROFILE = True
+    old_gate = fused._S0_PROFILE
+    fused._S0_PROFILE = True
     try:
         with tempfile.TemporaryDirectory() as td:
             t0, *_ = _build_fixture(td)
@@ -1770,7 +1770,7 @@ def test_front_sort_env_killswitch():
             os.environ.pop("REPLAY_FUSED_FRONT_SORT", None)
         else:
             os.environ["REPLAY_FUSED_FRONT_SORT"] = old_env
-        replay_fused._S0_PROFILE = old_gate
+        fused._S0_PROFILE = old_gate
     print("PASS test_front_sort_env_killswitch")
 
 
@@ -1783,8 +1783,8 @@ def test_front_rank_bg_env_killswitch():
     present (the worker's set_device/sort path engages there); a bogus
     knob value must raise with the knob named."""
     old_env = os.environ.get("REPLAY_FUSED_FRONT_RANK_BG")
-    old_gate = replay_fused._S0_PROFILE
-    replay_fused._S0_PROFILE = True
+    old_gate = fused._S0_PROFILE
+    fused._S0_PROFILE = True
     try:
         with tempfile.TemporaryDirectory() as td:
             t0, *_ = _build_fixture(td)
@@ -1824,7 +1824,7 @@ def test_front_rank_bg_env_killswitch():
             os.environ.pop("REPLAY_FUSED_FRONT_RANK_BG", None)
         else:
             os.environ["REPLAY_FUSED_FRONT_RANK_BG"] = old_env
-        replay_fused._S0_PROFILE = old_gate
+        fused._S0_PROFILE = old_gate
     print("PASS test_front_rank_bg_env_killswitch")
 
 
@@ -1900,12 +1900,12 @@ def test_front_rank_bg_world2():
         return
     old_env = os.environ.get("REPLAY_FUSED_FRONT_RANK_BG")
     old_s0_env = os.environ.get("REPLAY_S0_PROFILE")
-    old_gate = replay_fused._S0_PROFILE
+    old_gate = fused._S0_PROFILE
     # the env var (not just the module flag): the spawned shards bind
     # _S0_PROFILE at their own import, and rank 0's S0FRONT print is the
     # engagement evidence
     os.environ["REPLAY_S0_PROFILE"] = "1"
-    replay_fused._S0_PROFILE = True
+    fused._S0_PROFILE = True
     try:
         with tempfile.TemporaryDirectory() as td:
             t0, *_ = _build_fixture(td)
@@ -1934,7 +1934,7 @@ def test_front_rank_bg_world2():
             os.environ.pop("REPLAY_S0_PROFILE", None)
         else:
             os.environ["REPLAY_S0_PROFILE"] = old_s0_env
-        replay_fused._S0_PROFILE = old_gate
+        fused._S0_PROFILE = old_gate
     print("PASS test_front_rank_bg_world2")
 
 
@@ -1971,7 +1971,7 @@ def test_front_rank_bg_worker_unit():
     stats = {("abs_g", "adamw"): {"sum": 100.0},
              ("abs_g", "adams"): {"sum": 40.0}}
     label_total = {"adamw": 50.0, "adams": 8.0}
-    worker = replay_fused._FrontRankWorker(None, ks_map, stats, label_total)
+    worker = fused._FrontRankWorker(None, ks_map, stats, label_total)
     worker.start()
     for opt in ("adamw", "adams"):
         for r in (20, 30):
@@ -1982,8 +1982,8 @@ def test_front_rank_bg_worker_unit():
     exp_met = {}
     for opt in ("adamw", "adams"):
         for r in (20, 30):
-            exp_idcg = replay_fused._idcg_of_parts(idcg_parts[r])
-            exp_met[("abs_g", r, opt)] = replay_fused._fused_ranking(
+            exp_idcg = fused._idcg_of_parts(idcg_parts[r])
+            exp_met[("abs_g", r, opt)] = fused._fused_ranking(
                 torch.cat(sc_parts[r]), torch.cat(lb_parts[r]), ls_parts[r],
                 ks_map[r], stats[("abs_g", opt)]["sum"], label_total[opt],
                 exp_idcg)
@@ -1998,7 +1998,7 @@ def test_front_rank_bg_worker_unit():
         assert rankmet[("abs_g", r, "adamw")] != rankmet[("abs_g", r,
                                                           "adams")]
 
-    bad = replay_fused._FrontRankWorker(None, {20: ks_map[20]},
+    bad = fused._FrontRankWorker(None, {20: ks_map[20]},
                                         {("abs_g", "adamw"):
                                          {"sum": 100.0}}, {"adamw": 50.0})
     bad.start()
@@ -2025,15 +2025,15 @@ def test_front_rank_bg_worker_unit():
     # that lands on backpressure must discover the death through its
     # health check and raise bounded, not block forever on a queue
     # nothing drains anymore
-    real_ranking = replay_fused._fused_ranking
+    real_ranking = fused._fused_ranking
 
     def slow_poison(*_a, **_kw):
         time.sleep(0.5)
         raise ValueError("poison")
 
-    replay_fused._fused_ranking = slow_poison
+    fused._fused_ranking = slow_poison
     try:
-        full = replay_fused._FrontRankWorker(None, ks_map, stats,
+        full = fused._FrontRankWorker(None, ks_map, stats,
                                              label_total)
         full.start()
         for _i in range(5):
@@ -2052,7 +2052,7 @@ def test_front_rank_bg_worker_unit():
         assert time.perf_counter() - _tq < 5.0, \
             "the queue-full health check did not bound the submit"
     finally:
-        replay_fused._fused_ranking = real_ranking
+        fused._fused_ranking = real_ranking
     print("PASS test_front_rank_bg_worker_unit")
 
 
@@ -2083,7 +2083,7 @@ def test_shard_select_device_bitwise():
         print("SKIP test_shard_select_device_bitwise (no CUDA)")
         return
     gen = torch.Generator().manual_seed(20260912)
-    comms = replay_fused.Comms(rank=0, world=1, port=29613)
+    comms = fused.Comms(rank=0, world=1, port=29613)
     n = 200_000
     for cname, score in _adversarial_scores(n, gen).items():
         n_pos = max(8, n // 1000)
@@ -2091,8 +2091,8 @@ def test_shard_select_device_bitwise():
         if cname == "zero-heavy":
             ks = sorted(set(ks) | {max(1, n_pos // 2), min(n, n_pos * 4)})
         for k in ks:
-            m_cpu, t_cpu = replay_fused.shard_select(score, k, comms)
-            m_dev, t_dev = replay_fused.shard_select(
+            m_cpu, t_cpu = fused.shard_select(score, k, comms)
+            m_dev, t_dev = fused.shard_select(
                 score.to("cuda:0"), k, comms)
             assert torch.equal(m_cpu, m_dev.cpu()), (cname, k, "mask")
             assert t_cpu == t_dev, (cname, k, t_cpu, t_dev)
@@ -2107,7 +2107,7 @@ def test_all_gather_pad_dev_world1():
     if not torch.cuda.is_available():
         print("SKIP test_all_gather_pad_dev_world1 (no CUDA)")
         return
-    comms = replay_fused.Comms(rank=0, world=1, port=29614)
+    comms = fused.Comms(rank=0, world=1, port=29614)
     t = torch.rand(100_000, device="cuda:0")
     (got,) = comms.all_gather_pad_dev(t, "nccl")
     assert torch.equal(got, t.cpu())
@@ -2123,7 +2123,7 @@ def _agp_dev_world2_worker(rank, world, port):
     and fp32 payloads, every nccl result asserted bitwise against the gloo
     all_gather_pad ground truth on the same values."""
     torch.cuda.set_device(rank)  # production mapping: shard r -> cuda:r
-    comms = replay_fused.Comms(rank, world, port)
+    comms = fused.Comms(rank, world, port)
     try:
         assert comms.distributed and comms.world == 2
         # the same unanimous vote the engine's front block runs must pick
@@ -2164,7 +2164,7 @@ def test_all_gather_pad_dev_world2():
         print("SKIP test_all_gather_pad_dev_world2 (needs 2 visible GPUs)")
         return
     mp.spawn(_agp_dev_world2_worker,
-             args=(2, replay_fused._free_port()), nprocs=2, join=True)
+             args=(2, fused._free_port()), nprocs=2, join=True)
     print("PASS test_all_gather_pad_dev_world2")
 
 
@@ -2188,12 +2188,12 @@ def test_fused_select_device_bitwise():
             calls["n"] += 1
             return False
 
-        real_guard = replay_fused._device_ok_for_select
-        replay_fused._device_ok_for_select = refusing_guard
+        real_guard = fused._device_ok_for_select
+        fused._device_ok_for_select = refusing_guard
         try:
             fb = _run(_base_args(td, cache, t0, common))
         finally:
-            replay_fused._device_ok_for_select = real_guard
+            fused._device_ok_for_select = real_guard
         assert calls["n"] > 0, "guard never consulted — patch did not engage"
         for rep in (base, fb):
             rep["branch_results"][str(t0)]["replay"].pop("dense_cache_hit")
@@ -2210,8 +2210,8 @@ def test_select_env_killswitch():
         print("SKIP test_select_env_killswitch (no CUDA)")
         return
     old_env = os.environ.get("REPLAY_FUSED_SELECT")
-    old_gate = replay_fused._S0_PROFILE
-    replay_fused._S0_PROFILE = True
+    old_gate = fused._S0_PROFILE
+    fused._S0_PROFILE = True
     try:
         with tempfile.TemporaryDirectory() as td:
             t0, *_ = _build_fixture(td)
@@ -2238,7 +2238,7 @@ def test_select_env_killswitch():
             os.environ.pop("REPLAY_FUSED_SELECT", None)
         else:
             os.environ["REPLAY_FUSED_SELECT"] = old_env
-        replay_fused._S0_PROFILE = old_gate
+        fused._S0_PROFILE = old_gate
     print("PASS test_select_env_killswitch")
 
 
@@ -2273,12 +2273,12 @@ def test_select_nccl_world2():
         return
     old_env = os.environ.get("REPLAY_FUSED_SELECT")
     old_s0_env = os.environ.get("REPLAY_S0_PROFILE")
-    old_gate = replay_fused._S0_PROFILE
+    old_gate = fused._S0_PROFILE
     # the env var (not just the module flag): the spawned shards bind
     # _S0_PROFILE at their own import, and rank 0's S0FRONT print is the
     # engagement evidence
     os.environ["REPLAY_S0_PROFILE"] = "1"
-    replay_fused._S0_PROFILE = True
+    fused._S0_PROFILE = True
     try:
         with tempfile.TemporaryDirectory() as td:
             t0, *_ = _build_fixture(td)
@@ -2308,7 +2308,7 @@ def test_select_nccl_world2():
             os.environ.pop("REPLAY_S0_PROFILE", None)
         else:
             os.environ["REPLAY_S0_PROFILE"] = old_s0_env
-        replay_fused._S0_PROFILE = old_gate
+        fused._S0_PROFILE = old_gate
     print("PASS test_select_nccl_world2")
 
 
@@ -2505,9 +2505,9 @@ def test_s0_profile_counters():
     sets the env AND the module flag, restored in finally (monkeypatch
     semantics without a pytest fixture, so main() below keeps working)."""
     old_env = os.environ.get("REPLAY_S0_PROFILE")
-    old_gate = replay_fused._S0_PROFILE
+    old_gate = fused._S0_PROFILE
     os.environ["REPLAY_S0_PROFILE"] = "1"
-    replay_fused._S0_PROFILE = True
+    fused._S0_PROFILE = True
     try:
         with tempfile.TemporaryDirectory() as td:
             t0, W = _build_fixture(td)[0:2]
@@ -2604,7 +2604,7 @@ def test_s0_profile_counters():
             os.environ.pop("REPLAY_S0_PROFILE", None)
         else:
             os.environ["REPLAY_S0_PROFILE"] = old_env
-        replay_fused._S0_PROFILE = old_gate
+        fused._S0_PROFILE = old_gate
     print("PASS test_s0_profile_counters")
 
 

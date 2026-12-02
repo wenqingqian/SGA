@@ -330,9 +330,9 @@ def validate_sga_args(args=None) -> None:
             raise ValueError(
                 "sga_trace_async_backend='pinned_cuda' requires "
                 "sga_trace_async=true")
-        # Lazy import: sga.trace pulls in torch, so import it only when a
+        # Lazy import: sga.replay.trace pulls in torch, so import it only when a
         # trace config is actually present.
-        from sga.trace import parse_branch_points
+        from sga.replay.trace import parse_branch_points
         try:
             # write-back: the comma token parses into the sorted list
             args.sga_trace_branch_points = parse_branch_points(

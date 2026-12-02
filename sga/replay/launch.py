@@ -107,10 +107,11 @@ def _cfg_from_b64(blob):
 
 
 def _sga_root():
-    """This repo's root (the launcher file lives in <root>/sga/). On the
+    """This repo's root (the launcher lives in <root>/sga/replay/). On the
     nodes this path is the /workspace view — exactly what remote commands
     must use."""
-    return os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    return os.path.dirname(os.path.dirname(os.path.dirname(
+        os.path.abspath(__file__))))
 
 
 def _find_ssh_key(explicit=None):
@@ -187,12 +188,12 @@ def _preflight_child(local_rank, world, master, pf_port, pf_timeout,
 
 def _run_child(local_rank, world, cfg, port, frag_path, node_rank,
                local_shards):
-    """One production shard: replay_fused._worker with the local shard
+    """One production shard: fused._worker with the local shard
     index as ``rank`` (device cuda:{rank} per node) and the global rank
     delivered through the env (Comms reads it for the process-group rank)."""
     os.environ["SGA_GLOBAL_RANK"] = str(
         _global_rank_of(node_rank, local_rank, local_shards))
-    from sga.replay_fused import _worker
+    from .fused import _worker
     _worker(local_rank, world, cfg, port, frag_path)
 
 
@@ -495,7 +496,7 @@ def _sweep_node_workers(nodes, *, executor, ssh_key=None):
         try:
             subprocess.run(
                 _ssh_base_argv(node, key)
-                + ["pkill -f 'replay_launch.py --node-worker' || true"],
+                + ["pkill -f 'sga[.]replay[.]launch --node-worker' || true"],
                 capture_output=True, timeout=30)
         except (OSError, subprocess.TimeoutExpired):
             pass
@@ -550,9 +551,7 @@ def _render_node_cmd(node, node_rank, phase, *, sga_root, master, port,
         env["PYTHONPATH"] = (sga_root + os.pathsep
                              + env.get("PYTHONPATH", "")).rstrip(os.pathsep)
         env["PYTHONUNBUFFERED"] = "1"
-        return {"argv": [sys.executable,
-                         os.path.join(sga_root, "sga", "replay_launch.py"),
-                         *tail],
+        return {"argv": [sys.executable, "-m", "sga.replay.launch", *tail],
                 "env": env}
     if executor != "ssh":
         raise ValueError(f"unknown executor {executor!r}")
@@ -564,7 +563,7 @@ def _render_node_cmd(node, node_rank, phase, *, sga_root, master, port,
         f"cd {shlex.quote(sga_root)}; "
         f"PYTHONPATH={shlex.quote(sga_root + os.pathsep)}"
         "${PYTHONPATH:-} PYTHONUNBUFFERED=1 python "
-        f"{shlex.quote(os.path.join('sga', 'replay_launch.py'))} {quoted}"
+        f"-m sga.replay.launch {quoted}"
     )
     return {"argv": _ssh_base_argv(node, ssh_key) + [remote], "env": None}
 
@@ -611,8 +610,8 @@ def run_fused_branch_multinode(args, ctx, t0, nodes, *, executor=None,
     calling process must run on node 0 and share the NFS view of the other
     nodes (paths verbatim, /workspace view inside containers)."""
     import sga.replay as R
-    from sga.replay_fused import (_common_gates, _fused_cfg,
-                                  _populate_dense_cache)
+    from .fused import (_common_gates, _fused_cfg,
+                        _populate_dense_cache)
 
     executor = executor or os.environ.get("SGA_LAUNCH_EXECUTOR", "ssh")
     preflight_timeout = (preflight_timeout if preflight_timeout is not None

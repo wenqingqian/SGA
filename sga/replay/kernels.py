@@ -54,7 +54,7 @@ except ImportError:
 else:
     if triton.__version__ != "3.5.0":
         raise RuntimeError(
-            "sga.replay_kernels pins triton==3.5.0 (the conformance "
+            "sga.replay.kernels pins triton==3.5.0 (the conformance "
             f"recipe is stack-specific), found {triton.__version__}")
 
 _WARNED = False
@@ -271,7 +271,7 @@ def _check_contig(**ts):
     for name, t in ts.items():
         if not t.is_contiguous():
             raise ValueError(
-                f"replay_kernels requires contiguous tensors ({name} is "
+                f"sga.replay.kernels requires contiguous tensors ({name} is "
                 "not); the fused call sites pass contiguous slices")
 
 

@@ -23,7 +23,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from sga.engine import SGAEngine
 from sga.plugins import build_backend_plugin, build_optimizer, build_selection
-from sga.trace import (
+from sga.replay.trace import (
     TraceCollector,
     _AsyncGradWriter,
     _canonical_name,
@@ -113,7 +113,7 @@ def test_canonical_name_strips_module_prefixes():
 
 
 def test_zero_overhead_when_off_structural():
-    """No sga.trace config -> the engine holds _trace = None (the per-step
+    """No sga_trace_* config -> the engine holds _trace = None (the per-step
     slot cost is a single None-check)."""
     chunk = _FakeChunk()
     _seed_combo(_UPDATE)
@@ -660,12 +660,12 @@ def test_sparse_dump_compact_restore_on_dump_exception():
 def test_dump_dtype_bf16_ab_convert():
     """--sga-trace-dump-dtype bf16: the g payloads are the per-tensor
     round-to-nearest bf16 of the same fp32 dump — bit-identical to what
-    sga.trace_convert produces from the fp32 trace (so a runtime-bf16 trace
+    sga.replay.convert produces from the fp32 trace (so a runtime-bf16 trace
     and a converted trace are interchangeable replay inputs); state files
     stay fp32; catalog self-describes via g_dtype; the resume dtype matrix
     is fully pinned (refusals name g_dtype; the explicit-present-and-equal
     bf16/bf16 cell — the feature's crash-resume scenario — is accepted)."""
-    from sga.trace_convert import convert
+    from sga.replay.convert import convert
     with tempfile.TemporaryDirectory() as td:
         dirs = {
             "fp32": os.path.join(td, "a_fp32"),
@@ -832,7 +832,7 @@ def test_async_parity_with_sync():
     bitwise-equal g payloads, equal meta and catalog — async changes WHEN
     the bytes land, never WHICH bytes (the fp32 and bf16 arms both hold;
     bf16 state files stay fp32 and the catalog self-describes g_dtype)."""
-    from sga.trace_convert import convert
+    from sga.replay.convert import convert
     with tempfile.TemporaryDirectory() as td:
         runs = {}
         for tag, extra in (

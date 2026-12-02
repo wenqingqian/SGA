@@ -243,7 +243,7 @@ def execute(a, name, cmd, env, negative=False):
 def prepare_replay(a):
     import torch
     sys.path[:0] = [str(a.sga_root), str(a.megatron_root)]
-    from sga.replay_export import layout_fingerprint
+    from sga.replay.export import layout_fingerprint
     catalog_file = torch.load(a.output_root / "trace/catalog.pt", weights_only=False, map_location="cpu")
     cat = catalog_file["catalog"]
     require(catalog_file.get("g_dtype") == "fp32", "capture dtype mismatch")

@@ -22,10 +22,10 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from sga import replay as soa
-from sga import replay_export
-from sga import replay_fused
+from sga.replay import export as replay_export
+from sga.replay import fused
 from sga.plugins import scores
-from sga.replay_fused import Comms
+from sga.replay.fused import Comms
 from test_replay_cycle import BASE_META, reference_cycle
 
 
@@ -283,15 +283,15 @@ def test_world2_cross_shard_endpoint_matches_independent_reference(
         "N": n_total, "state_files": state_files, "g_files": g_files,
         "catalog": catalog,
     }
-    score_names = replay_fused._common_gates(args)
-    cfg = replay_fused._fused_cfg(args, ctx, T0, score_names)
+    score_names = fused._common_gates(args)
+    cfg = fused._fused_cfg(args, ctx, T0, score_names)
     cfg["export"] = _test_request(tmp_path / "endpoints", tmp_path)
-    replay_fused._populate_dense_cache(args, ctx, cfg, T0)
+    fused._populate_dense_cache(args, ctx, cfg, T0)
     frag = tmp_path / "branch.pt"
     frag.touch()
     mp.spawn(
-        replay_fused._worker,
-        args=(2, cfg, replay_fused._free_port(), str(frag)),
+        fused._worker,
+        args=(2, cfg, fused._free_port(), str(frag)),
         nprocs=2, join=True)
     state_path = (
         tmp_path / "endpoints" / "abs_g_r40_T2" / "trace"

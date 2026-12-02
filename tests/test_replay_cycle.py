@@ -6,7 +6,7 @@ Run from anywhere (CPU only, torch + stdlib):
     python SGA/tests/test_replay_cycle.py
 
 The cycle semantics (offline twin of the online cyclic semantics) are served
-by the fused single-pass engine (sga.replay_fused, --replay-mode cycle):
+by the fused single-pass engine (sga.replay.fused, --replay-mode cycle):
 masked steps communicate ``q = g ⊙ sel`` (clipped by the masked norm) and
 accumulate the unselected pre-clip gradient into a residual; every
 ``cycle_len`` steps a full-sync boundary commits ``q = g + residual``
@@ -35,7 +35,7 @@ Tests (importing sga.replay):
 9. bf16 screening copies (--trace-dtype bf16): bitwise no-op on fp32 traces;
    on bf16 copies the upcast path stays within the quantization band; a bf16
    payload replayed with the upcast off fails loudly.
-10. sga.trace_convert: one-way fp32->bf16 copy contract (payloads bf16,
+10. sga.replay.convert: one-way fp32->bf16 copy contract (payloads bf16,
     meta/catalog/states verbatim), step-range selection, rejections,
     --overwrite removes stale out-of-range files.
 11. --self-check provenance: --trace-dtype is threaded into the dense replay
@@ -59,8 +59,8 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from sga import replay as soa
-from sga import replay_fused
-from sga import trace_convert as tc
+from sga.replay import fused
+from sga.replay import convert as tc
 
 
 # ---------------------------------------------------------------------------
@@ -274,7 +274,7 @@ def _run_module(tmpdir, name, w0, m0, v0, t0, W, score_name, ratio_pct, T,
     dict (no 8-decimal sanitize), so num_at keeps full fp64 precision — and
     return num_at {h: num} as distortion[h] * den[h]. Single-value axis
     sets keep the bare score key (suffix rules only fire on real sets)."""
-    from sga import replay_fused
+    from sga.replay import fused
 
     catalog, names, offsets, N, state_files, g_files = soa.discover_trace(
         tmpdir)
@@ -295,7 +295,7 @@ def _run_module(tmpdir, name, w0, m0, v0, t0, W, score_name, ratio_pct, T,
         dual_lr_set=[dual_lr if dual_lr is not None else "1"],
         selection_semantics="topk",
     )
-    br = replay_fused.run_fused_branch(args, ctx, t0)
+    br = fused.run_fused_branch(args, ctx, t0)
     den = br["replay"]["den_norm_at_horizon"]
     dist = br["per_ratio"][str(ratio_pct)]["scores"][score_name]["distortion"]
     return {int(h): (None if dist[str(h)] is None
@@ -454,7 +454,7 @@ def test_param_axes_mixed_equivalence():
                         optimizer=opt, fold=fold, dual_lr=dl)
         # the mixed run: two optimizers x two folds x two dl tokens in one
         # engine pass
-        from sga import replay_fused
+        from sga.replay import fused
         catalog, names, offsets, N, state_files, g_files = \
             soa.discover_trace(td)
         ctx = {"trace_dir": os.path.abspath(td), "names": names,
@@ -471,7 +471,7 @@ def test_param_axes_mixed_equivalence():
             fold_set=[False, True], dual_lr_set=["1", "0.5"],
             selection_semantics="topk",
         )
-        br = replay_fused.run_fused_branch(args, ctx, t0)
+        br = fused.run_fused_branch(args, ctx, t0)
         scores = br["per_ratio"][str(ratio_pct)]["scores"]
         den = br["replay"]["den_norm_at_horizon"]
         assert set(den) == {"adamw", "adams"}, "per-optimizer denominators"
@@ -1002,7 +1002,7 @@ def test_trace_dtype_bf16():
 
 
 def test_trace_convert_module():
-    """sga.trace_convert: one-way fp32->bf16 copy — g payloads become bf16
+    """sga.replay.convert: one-way fp32->bf16 copy — g payloads become bf16
     with meta preserved and values exactly the bf16 rounding of the source,
     states are copied verbatim (fp32) and the catalog verbatim except its
     self-describing g_dtype flip, the step range selects which
@@ -1187,7 +1187,7 @@ def test_fp32_scan_policy():
             device="cpu", seed=1234, verbose=False,
         )
         try:
-            replay_fused.run_fused_branch(args, ctx, t0)
+            fused.run_fused_branch(args, ctx, t0)
         except ValueError as e:
             assert "fp64 is reserved for --self-check" in str(e), e
         else:

@@ -228,7 +228,7 @@ if __name__ == "__main__":
     try:
         if (args.sga_eval_trace_state is not None
                 or args.sga_eval_output is not None):
-            from sga.trace_eval import TraceEvalSession
+            from sga.replay.evaluate import TraceEvalSession
 
             trace_eval = TraceEvalSession(args)
             trace_eval.prepare()

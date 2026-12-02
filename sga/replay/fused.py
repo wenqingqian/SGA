@@ -29,7 +29,7 @@ group — sharded across processes:
   process computes the dense pass with the classic machinery and saves the
   cache once (before the shards start), then every shard slices the
   artifacts.
-- Multi-node (``sga/replay_launch.py``): shard r lives on node
+- Multi-node (``sga/replay/launch.py``): shard r lives on node
   r // (world / M) at cuda:(r % (world / M)); the rendezvous is env-driven
   (SGA_MASTER_ADDR / SGA_MASTER_PORT / SGA_GLOBAL_RANK) and every rank-0
   role below is keyed by the GLOBAL rank, so "rank 0" always means the
@@ -316,7 +316,7 @@ def shard_select(score, k, comms, prof=None):
         prof[key] += _now - _t
         _t = _now
 
-    from sga import replay_kernels as K
+    from . import kernels as K
     k_sel = K.arm_select(score)
     if k_sel:
         hist, _nf = K.hist_top16(score)
@@ -1180,7 +1180,7 @@ def _worker(rank, world, cfg, port, frag_path):
         raise ValueError(
             f"REPLAY_FUSED_KERNEL={kmode!r} is not one of the "
             "allowed values ('auto', 'off')")
-    from sga import replay_kernels as K
+    from . import kernels as K
     K.MODE = kmode
     k_on = K.arm(dev.startswith("cuda"), replay_dtype)
     if comms.global_rank == 0:
@@ -1916,7 +1916,7 @@ def _worker(rank, world, cfg, port, frag_path):
 
         _t0c = time.perf_counter() if prof else 0.0
         if cfg.get("export") is not None:
-            from sga import replay_export as RE
+            from . import export as RE
             RE.export_group_endpoints(
                 group, states, sp=sp, names=names, catalog=catalog,
                 bounds=shard_bounds(N, world), comms=comms, cfg=cfg,
@@ -2276,7 +2276,7 @@ def _common_gates(args):
         if nodes:
             # multinode early fail: the launcher runs no shards, so check
             # the per-node share (ceil — divisibility is the launcher's
-            # own gate); replay_launch._cuda_shard_gate re-checks the real
+            # own gate); launch._cuda_shard_gate re-checks the real
             # local count on every node in both phases
             share = -(-world // len(nodes))
             if share > torch.cuda.device_count():
@@ -2335,7 +2335,7 @@ def _fused_cfg(args, ctx, t0, score_names):
     if export_dir is None:
         export_dir = os.environ.get("SGA_REPLAY_EXPORT_DIR")
     if export_dir:
-        from sga import replay_export as RE
+        from . import export as RE
         window_steps, _W, eff_horizons = _window_and_horizons(
             ctx["g_files"], t0, args.window, args.horizons)
         cfg["export"] = RE.make_export_request(
@@ -2389,7 +2389,7 @@ def _populate_dense_cache(args, ctx, cfg, t0):
 def run_fused_branch(args, ctx, t0):
     """One branch point through the fused engine (single node); returns the
     complete branch dict (same JSON shape as process_branch). Multi-node
-    runs go through sga.replay_launch.run_fused_branch_multinode."""
+    runs go through sga.replay.launch.run_fused_branch_multinode."""
     score_names = _common_gates(args)
     world = args.fused_shards
     if world < 1:

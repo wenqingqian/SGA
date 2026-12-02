@@ -277,7 +277,7 @@ def _add_sga_trace_args(parser: argparse.ArgumentParser):
         help="storage dtype of the g payloads in step_*_g.pt files. "
              "bf16 dumps the per-tensor round-to-nearest bf16 value "
              "(bit-identical to converting an fp32 trace with "
-             "sga.trace_convert), halving dump volume and skipping the "
+             "sga.replay.convert), halving dump volume and skipping the "
              "post-hoc conversion pass; state files stay fp32 either "
              "way. Default fp32 (zero-drift).")
     group.add_argument(

@@ -22,10 +22,10 @@ sys.path.insert(0, os.environ.get("MEGATRON_SGA_DIR")
                 or os.path.join(os.path.dirname(os.path.dirname(
                     os.path.dirname(os.path.abspath(__file__)))), "Megatron-LM"))
 
-import sga.trace_eval as trace_eval_module
+import sga.replay.evaluate as trace_eval_module
 from sga.config.arguments import add_sga_args
 from sga.launcher.backend_megatron import _get_args_megatron
-from sga.trace_eval import (
+from sga.replay.evaluate import (
     TraceEvalError,
     TraceEvalSession,
     aggregate_loss_rows,
@@ -170,7 +170,7 @@ def test_stock_evaluate_is_called_once_per_iteration(monkeypatch):
         return {"lm loss": torch.tensor(float(index))}, None, False
 
     session._originals = {"evaluate": fake_evaluate}
-    monkeypatch.setattr("sga.trace_eval.print_rank_last", lambda *args: None)
+    monkeypatch.setattr("sga.replay.evaluate.print_rank_last", lambda *args: None)
     session._evaluate_and_print_results(
         "iteration 5000 on validation set", object(), object(), [object()],
         5000, None, SimpleNamespace())

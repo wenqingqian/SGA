@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Replay-kernel conformance matrix (sga/replay_kernels.py vs the torch
+"""Replay-kernel conformance matrix (sga/replay/kernels.py vs the torch
 eager chains it replaces), CUDA-only — without a GPU or triton every
 test here is a vacuous pass (the dispatch falls back to torch there by
 design).
@@ -38,7 +38,7 @@ try:
 except ImportError:
     HAVE = False
 
-from sga import replay_kernels as K
+from sga.replay import kernels as K
 from sga.plugins.scores import get_score_spec
 from sga.replay import (_adams_step_inplace, _adam_step_inplace,
                         _opt_step_inplace)

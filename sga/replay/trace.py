@@ -30,7 +30,7 @@ lr/betas/eps/wd), letting the new replay resolve exact per-group
 hyperparameters, and the catalog carries a top-level ``g_dtype``
 storage-dtype tag for the per-step g payloads (fp32|bf16; the runtime bf16
 dump's self-describing marker, enforced by the resume guard below and read
-by ``sga.trace_convert``). Catalog keys are canonical parameter names with
+by ``sga.replay.convert``). Catalog keys are canonical parameter names with
 every leading ``module.`` wrapper stripped; the engine derives names from
 the attached chunks and reads the grad norm from its own clip.
 
@@ -844,7 +844,7 @@ class TraceCollector:
 
     def _dump_grad(self, step: int, meta: dict) -> None:
         # g_dtype=bfloat16 stores the per-tensor round-to-nearest bf16 value
-        # — bit-identical to converting an fp32 dump with sga.trace_convert
+        # — bit-identical to converting an fp32 dump with sga.replay.convert
         # (same .to(bfloat16) on the same fp32 source), so a runtime-bf16
         # trace and a converted trace are interchangeable replay inputs.
         if not self.async_enabled:

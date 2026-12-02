@@ -71,13 +71,13 @@ echo "== [3/5] world=2 cross-node ($MASTER + $WORKER), cold cache =="
 echo "   (exercises: node-0 parent populate -> publish -> out-of-band"
 echo "    confirmation on $WORKER -> bounded preflight -> ssh node-workers)"
 run "$MASTER" "$COND && cd $REMOTE_SGA && $MEGATRON_SGA_DIR_OPT source env.sh >/dev/null 2>&1; \
-  PYTHONUNBUFFERED=1 python sga/replay.py $ARGS --fused-shards 2 \
+  PYTHONUNBUFFERED=1 python -m sga.replay $ARGS --fused-shards 2 \
   --nodes $MASTER,$WORKER --launch-log-dir $REMOTE_WORK/logs \
   --out $REMOTE_WORK/report_w2.json"
 
 echo "== [4/5] world=1 reference on master (cache hit) =="
 run "$MASTER" "$COND && cd $REMOTE_SGA && $MEGATRON_SGA_DIR_OPT source env.sh >/dev/null 2>&1; \
-  PYTHONUNBUFFERED=1 python sga/replay.py $ARGS --fused-shards 1 \
+  PYTHONUNBUFFERED=1 python -m sga.replay $ARGS --fused-shards 1 \
   --out $REMOTE_WORK/report_w1.json"
 
 echo "== [5/5] pure-reordering band compare (world2 vs world1) =="

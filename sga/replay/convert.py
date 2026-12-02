@@ -14,7 +14,7 @@ gradients belong to the IO-halving being screened.
 
 Usage (SGA repo root on PYTHONPATH):
 
-    python -m sga.trace_convert --src <trace-dir> --dst <dst-dir> \
+    python -m sga.replay.convert --src <trace-dir> --dst <dst-dir> \
         [--from-step S] [--to-step E] [--overwrite]
 
 S/E select the half-open step range [S, E) (default: every g/state file in

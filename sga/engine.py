@@ -71,7 +71,7 @@ from sga.plugins.optimizer import OptContext, ParamRecord
 from sga.plugins.scores import get_score_spec
 from sga.shadow import readonly_score
 from sga.support import BucketSupport, IndexPool, Support
-from sga.trace import TraceCollector
+from sga.replay.trace import TraceCollector
 
 
 class SGAEngineError(RuntimeError):

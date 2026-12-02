@@ -2,7 +2,7 @@
 """Replay's balanced-histogram selection emulation must be BIT-FAITHFUL
 to the online engine's plugin selection.
 
-Compares replay_fused.shard_select_balanced (flat score + per-param entries)
+Compares fused.shard_select_balanced (flat score + per-param entries)
 against plugins.selection._histogram.select_masks_histogram(mode='balanced',
 global_allreduce=False) (the per-view form the online engine runs under its
 replicated full-sync scores) on random score vectors with awkward view
@@ -26,11 +26,11 @@ import tempfile
 import torch
 import torch.multiprocessing as mp
 
-from sga import replay_fused
+from sga.replay import fused
 from sga.plugins.selection._histogram import (
     _HIST_MODES, _accumulate_histogram, _balanced_crossing_bin,
     _sampled_count, select_masks_histogram)
-from sga.replay_fused import shard_select_balanced
+from sga.replay.fused import shard_select_balanced
 
 
 class _Comms1:
@@ -102,7 +102,7 @@ def _shard_worker(rank, world, port, flat, sizes, bounds, k, out_dir):
     """One replay shard: select on ITS slice with the real Comms process
     group (gloo over localhost) and drop the mask piece + threshold to
     disk (mp.spawn workers return nothing)."""
-    comms = replay_fused.Comms(rank, world, port)
+    comms = fused.Comms(rank, world, port)
     lo, hi = bounds[comms.global_rank]
     mask, thresh = shard_select_balanced(
         flat[lo:hi], k, comms, _entries_of(sizes, lo, hi))
@@ -126,9 +126,9 @@ def run_shard_parity(views, k, world, tag, bounds=None):
     mask1, thresh1 = shard_select_balanced(
         flat, k, _Comms1(), _entries_of(sizes))
     if bounds is None:
-        bounds = replay_fused.shard_bounds(n, world)
+        bounds = fused.shard_bounds(n, world)
     with tempfile.TemporaryDirectory() as td:
-        port = replay_fused._free_port()
+        port = fused._free_port()
         mp.spawn(_shard_worker,
                  args=(world, port, flat, sizes, bounds, k, td),
                  nprocs=world, join=True)

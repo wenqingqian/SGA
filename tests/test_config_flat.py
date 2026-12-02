@@ -185,7 +185,7 @@ def test_inv2_prefix_machines_are_gone():
     import sga.plugins.scores as scores_mod
     import sga.plugins.selection.topk as topk_mod
     import sga.runtime as runtime_mod
-    import sga.trace as trace_mod
+    import sga.replay.trace as trace_mod
     from sga import plugins as plugins_mod
 
     assert not hasattr(V, "engine_section_defaults")
@@ -684,8 +684,8 @@ def test_always_sync_layers_parser_edge_table():
 
 # ---------------------------------------------------------------- INV-6
 _CONSUMER_FILES = {
-    "engine": ("sga/engine.py", "sga/runtime.py", "sga/trace.py"),
-    "route": ("sga/train_gpt.py", "sga/trace_eval.py"),
+    "engine": ("sga/engine.py", "sga/runtime.py", "sga/replay/trace.py"),
+    "route": ("sga/train_gpt.py", "sga/replay/evaluate.py"),
     "selection": ("sga/plugins/selection/topk.py",),
     "optimizer": ("sga/plugins/optimizer/adamw.py",),
     "backend": ("sga/backends/torch_pipelined_index.py",

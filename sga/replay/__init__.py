@@ -2,7 +2,7 @@
 """SGA offline replay oracle: score evaluation on recorded training traces.
 
 consumes pre-commit trace dumps produced by the engine-side trace
-collector (sga.trace config) and,
+collector (sga_trace_* options) and,
 offline, computes per-coordinate oracle scores and evaluates their
 predictive power over a replay window. Trace format is byte-compatible with
 the legacy collector (catalog.pt / step_NNNNNN_state.pt / step_NNNNNN_g.pt),
@@ -27,7 +27,7 @@ Replay modes:
 - ``cycle``: residual accumulation + boundary full-sync fold + mask
   re-selection every --cycle-len steps (offline twin of the online cyclic
   semantics), always served by the fused single-pass engine
-  (sga/replay_fused.py) and therefore requiring --dense-cache (populated
+  (sga/replay/fused.py) and therefore requiring --dense-cache (populated
   automatically on the first run). Boundary steps are dense, so d@1 is
   structurally 0 — the informative within-cycle horizons start at H=2.
   Single-node cycle replay defaults to balanced-histogram; multi-node
@@ -70,7 +70,7 @@ Usage (SGA repo root on PYTHONPATH):
     python -m sga.replay --trace-dir <dir> --self-check 40 60
 
     # offline acceleration: bf16 screening copy + dense-artifact cache
-    python -m sga.trace_convert --src <fp32-trace> --dst <bf16-trace>
+    python -m sga.replay.convert --src <fp32-trace> --dst <bf16-trace>
     python -m sga.replay --trace-dir <bf16-trace> ... --trace-dtype bf16 \
         --dense-cache <cache-dir>
 """
@@ -1641,7 +1641,7 @@ def main(argv=None):
     ap.add_argument("--trace-dtype", default="fp32", choices=["fp32", "bf16"],
                     help="g payload dtype in the trace: fp32 (original "
                          "dumps) or bf16 (screening copies built by "
-                         "sga.trace_convert; payloads upcast to fp32 at "
+                         "sga.replay.convert; payloads upcast to fp32 at "
                          "load, replay arithmetic unchanged)")
     ap.add_argument("--dense-cache", default=None, metavar="DIR",
                     help="cache directory for the dense replay artifacts "
@@ -1765,7 +1765,7 @@ def main(argv=None):
                          "(the count knob rules)")
     ap.add_argument("--nodes", default=None,
                     help="comma list of node addresses for a multi-node "
-                         "fused run (sga.replay_launch; this process must "
+                         "fused run (sga.replay.launch; this process must "
                          "run on the FIRST node and share the other nodes' "
                          "NFS path view; shard r -> node r // (shards/nodes), "
                          "device cuda:(r %% (shards/nodes)); requires "
@@ -1825,7 +1825,7 @@ def main(argv=None):
                          "registered scores")
     ap.add_argument("--window", type=int, default=100,
                     help="trace window length (matches the collector's "
-                         "sga.trace.window)")
+                         "sga_trace_window)")
     ap.add_argument("--seed", type=int, default=1234, help="RNG seed")
     ap.add_argument("--verbose", action="store_true")
     args = ap.parse_args(argv)
@@ -2054,11 +2054,11 @@ def main(argv=None):
     for t0 in branch_pts:
         if args.replay_mode == "cycle":
             if args.nodes:
-                from sga.replay_launch import run_fused_branch_multinode
+                from .launch import run_fused_branch_multinode
                 branch_results[str(t0)] = run_fused_branch_multinode(
                     args, ctx, t0, args.nodes, ssh_key=args.ssh_key)
             else:
-                from sga.replay_fused import run_fused_branch
+                from .fused import run_fused_branch
                 branch_results[str(t0)] = run_fused_branch(args, ctx, t0)
         else:
             branch_results[str(t0)] = process_branch(t0, ctx, args)
@@ -2125,7 +2125,3 @@ def main(argv=None):
 
     print_summary(report)
     return report
-
-
-if __name__ == "__main__":
-    main()

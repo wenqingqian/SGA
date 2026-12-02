@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Unit tests for the multi-node fused replay launcher (sga.replay_launch).
+"""Unit tests for the multi-node fused replay launcher (sga.replay.launch).
 
 Run from anywhere (CPU only; the "multi-node" simulations run both
 node-workers on the local host and rendezvous them over 127.0.0.1, so the
@@ -54,7 +54,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from sga import replay as soa
-from sga import replay_launch
+from sga.replay import launch
 from test_replay_fused import _base_args, _build_fixture, _compare_world2
 
 
@@ -103,7 +103,7 @@ def _record_spawns():
     in a finally, AFTER the launcher-contract assertions (reaping a
     survivor there would mask the very bug the assertions look for)."""
     spawned = []
-    real_spawn = replay_launch._spawn_node
+    real_spawn = launch._spawn_node
 
     def fake_spawn(node, node_rank, phase, render, log_dir):
         proc, log_path = real_spawn(node, node_rank, phase, render, log_dir)
@@ -111,7 +111,7 @@ def _record_spawns():
         return proc, log_path
 
     def restore():
-        replay_launch._spawn_node = real_spawn
+        launch._spawn_node = real_spawn
         for p in spawned:
             if p.poll() is None:
                 p.kill()
@@ -120,7 +120,7 @@ def _record_spawns():
             except subprocess.TimeoutExpired:
                 pass
 
-    replay_launch._spawn_node = fake_spawn
+    launch._spawn_node = fake_spawn
     return spawned, restore
 
 
@@ -137,10 +137,10 @@ def test_cfg_b64_roundtrip():
            "chunk_mb": 1, "device": "cpu", "dense_cache": "/w/cache",
            "max_configs": 2, "seed": 1234, "verbose": False,
            "dense_cache_hit": False}
-    blob = replay_launch._cfg_to_b64(cfg)
+    blob = launch._cfg_to_b64(cfg)
     assert all(c.isalnum() or c in "+/=" for c in blob), \
         "cfg blob must be argv-safe ascii"
-    assert replay_launch._cfg_from_b64(blob) == cfg
+    assert launch._cfg_from_b64(blob) == cfg
     print("PASS test_cfg_b64_roundtrip")
 
 
@@ -150,10 +150,10 @@ def test_node_worker_preflight_world2():
     banner must carry the actual plumbing (master:endpoint, world,
     local_shards) so argv-plumbing regressions surface here, not only on
     real nodes."""
-    port = replay_launch._free_port_host()
+    port = launch._free_port_host()
     buf = io.StringIO()
     with redirect_stdout(buf):
-        replay_launch.main([
+        launch.main([
             "--node-worker", "--phase", "preflight",
             "--master", "127.0.0.1", "--preflight-port", str(port),
             "--world", "2", "--local-shards", "2", "--node-rank", "0",
@@ -193,7 +193,7 @@ def test_node_worker_arg_gates():
         buf = io.StringIO()
         with redirect_stderr(buf):
             try:
-                replay_launch.main(argv)
+                launch.main(argv)
             except SystemExit as e:
                 assert e.code == 2, (argv, e.code)
             else:
@@ -211,7 +211,7 @@ def test_node_worker_preflight_cuda_gate():
                             device="cuda", master="127.0.0.1",
                             preflight_port=1, preflight_timeout=5.0)
     try:
-        replay_launch._node_worker_preflight(ns)
+        launch._node_worker_preflight(ns)
     except ValueError as e:
         assert "CUDA_VISIBLE_DEVICES" in str(e), str(e)
     else:
@@ -241,7 +241,7 @@ def test_multinode_local_world2_band():
         # multi-node arm on a FRESH cache: miss -> node-0 parent populate
         # -> publish confirmation -> two simulated nodes
         fresh_cache = os.path.join(td, "dense_cache_cold")
-        out = replay_launch.run_fused_branch_multinode(
+        out = launch.run_fused_branch_multinode(
             _multinode_args(td, fresh_cache, t0, 2), _ctx(td), t0,
             ["127.0.0.1", "127.0.0.1"], executor="local")
         assert out["replay"]["dense_cache_hit"] is False
@@ -266,7 +266,7 @@ def test_multinode_local_world4_band():
         f1 = _run(_base_args(td, cache, t0, ["--fused-shards", "1"]))
         # cache-hit arm: the cold populate/confirm path is pinned by the
         # world=2 band test above; this arm pins the shard->node composition
-        out = replay_launch.run_fused_branch_multinode(
+        out = launch.run_fused_branch_multinode(
             _multinode_args(td, cache, t0, 4), _ctx(td), t0,
             ["127.0.0.1", "127.0.0.1"], executor="local")
         w4 = soa.sanitize({"branch_results": {str(t0): out}}, nd=8)
@@ -282,7 +282,7 @@ def test_multinode_single_node_degenerate():
         t0 = _build_fixture(td)[0]
         cache = os.path.join(td, "dense_cache")
         f1 = _run(_base_args(td, cache, t0, ["--fused-shards", "1"]))
-        out = replay_launch.run_fused_branch_multinode(
+        out = launch.run_fused_branch_multinode(
             _multinode_args(td, cache, t0, 2), _ctx(td), t0,
             ["127.0.0.1"], executor="local")
         w2 = soa.sanitize({"branch_results": {str(t0): out}}, nd=8)
@@ -303,23 +303,23 @@ def test_multinode_multi_optimizer_cache_confirm():
         t0 = _build_fixture(td)[0]
         fresh_cache = os.path.join(td, "dense_cache_2opt")
         seen = []
-        real_confirm = replay_launch._confirm_cache_visible
+        real_confirm = launch._confirm_cache_visible
 
         def spy_confirm(node, cache_path, expected_bytes, **kw):
             seen.append((node, cache_path))
             return real_confirm(node, cache_path, expected_bytes, **kw)
 
-        replay_launch._confirm_cache_visible = spy_confirm
+        launch._confirm_cache_visible = spy_confirm
         buf = io.StringIO()
         try:
             with redirect_stdout(buf):
-                out = replay_launch.run_fused_branch_multinode(
+                out = launch.run_fused_branch_multinode(
                     _multinode_args(td, fresh_cache, t0, 2,
                                     optimizer="adamw,adams"),
                     _ctx(td), t0, ["127.0.0.1", "127.0.0.1"],
                     executor="local")
         finally:
-            replay_launch._confirm_cache_visible = real_confirm
+            launch._confirm_cache_visible = real_confirm
         # one confirm per optimizer on the one remote node (node 0 is the
         # parent itself), each a distinct existing cache file
         assert len(seen) == 2, seen
@@ -378,7 +378,7 @@ def test_multinode_gates():
         ]
         for ns, nodes, msg, executor in cases:
             try:
-                replay_launch.run_fused_branch_multinode(
+                launch.run_fused_branch_multinode(
                     ns, _ctx(td), t0, nodes, executor=executor)
             except ValueError as e:
                 assert msg in str(e), (msg, str(e))
@@ -398,7 +398,7 @@ def test_multinode_cuda_share_gate():
     while 32 over 2 (16/node) and the single-node world=16 spelling both
     fail — the latter with the unchanged single-node message (the CLI
     gate test in test_replay_fused matches it)."""
-    from sga.replay_fused import _common_gates
+    from sga.replay.fused import _common_gates
     with tempfile.TemporaryDirectory() as td:
         ns = _multinode_args(td, os.path.join(td, "dc"), 1000, 16,
                              device="cuda")
@@ -438,17 +438,17 @@ def test_multinode_preflight_failure_loud():
     blocker.bind(("127.0.0.1", 0))
     blocker.listen(1)
     occupied = blocker.getsockname()[1]
-    real_pick, real_margin = replay_launch._pick_ports, \
-        replay_launch._PREFLIGHT_MARGIN_S
-    replay_launch._pick_ports = lambda: (occupied, occupied)
-    replay_launch._PREFLIGHT_MARGIN_S = 3.0  # tighten the test, not prod
+    real_pick, real_margin = launch._pick_ports, \
+        launch._PREFLIGHT_MARGIN_S
+    launch._pick_ports = lambda: (occupied, occupied)
+    launch._PREFLIGHT_MARGIN_S = 3.0  # tighten the test, not prod
     spawned, restore = _record_spawns()
     try:
         with tempfile.TemporaryDirectory() as td:
             t0 = _build_fixture(td)[0]
             cache = os.path.join(td, "dense_cache")
             try:
-                replay_launch.run_fused_branch_multinode(
+                launch.run_fused_branch_multinode(
                     _multinode_args(td, cache, t0, 2), _ctx(td), t0,
                     ["127.0.0.1", "127.0.0.1"], executor="local",
                     preflight_timeout=5.0)
@@ -468,8 +468,8 @@ def test_multinode_preflight_failure_loud():
             assert spawned and all(p.poll() is not None for p in spawned), \
                 [p.poll() for p in spawned]
     finally:
-        replay_launch._pick_ports = real_pick
-        replay_launch._PREFLIGHT_MARGIN_S = real_margin
+        launch._pick_ports = real_pick
+        launch._PREFLIGHT_MARGIN_S = real_margin
         blocker.close()
         restore()
     print("PASS test_multinode_preflight_failure_loud")
@@ -484,7 +484,7 @@ def test_multinode_run_phase_early_kill():
     with tempfile.TemporaryDirectory() as td:
         t0 = _build_fixture(td)[0]
         cache = os.path.join(td, "dense_cache")
-        real_render = replay_launch._render_node_cmd
+        real_render = launch._render_node_cmd
 
         def fake_render(node, node_rank, phase, **kw):
             if phase == "preflight":
@@ -494,10 +494,10 @@ def test_multinode_run_phase_early_kill():
             return {"argv": _sleep_argv(), "env": None}
 
         spawned, restore = _record_spawns()
-        replay_launch._render_node_cmd = fake_render
+        launch._render_node_cmd = fake_render
         try:
             try:
-                replay_launch.run_fused_branch_multinode(
+                launch.run_fused_branch_multinode(
                     _multinode_args(td, cache, t0, 2), _ctx(td), t0,
                     ["127.0.0.1", "127.0.0.1"], executor="local")
             except RuntimeError as e:
@@ -510,7 +510,7 @@ def test_multinode_run_phase_early_kill():
             assert spawned and all(p.poll() is not None for p in spawned), \
                 [p.poll() for p in spawned]
         finally:
-            replay_launch._render_node_cmd = real_render
+            launch._render_node_cmd = real_render
             restore()
     print("PASS test_multinode_run_phase_early_kill")
 
@@ -523,7 +523,7 @@ def test_multinode_spawn_failure_leaves_no_child():
     with tempfile.TemporaryDirectory() as td:
         t0 = _build_fixture(td)[0]
         cache = os.path.join(td, "dense_cache")
-        real_render = replay_launch._render_node_cmd
+        real_render = launch._render_node_cmd
 
         def fake_render(node, node_rank, phase, **kw):
             if node_rank == 0:
@@ -531,10 +531,10 @@ def test_multinode_spawn_failure_leaves_no_child():
             raise ValueError("render boom on the second node")
 
         spawned, restore = _record_spawns()
-        replay_launch._render_node_cmd = fake_render
+        launch._render_node_cmd = fake_render
         try:
             try:
-                replay_launch.run_fused_branch_multinode(
+                launch.run_fused_branch_multinode(
                     _multinode_args(td, cache, t0, 2), _ctx(td), t0,
                     ["127.0.0.1", "127.0.0.1"], executor="local")
             except ValueError as e:
@@ -544,7 +544,7 @@ def test_multinode_spawn_failure_leaves_no_child():
             assert spawned and all(p.poll() is not None for p in spawned), \
                 [p.poll() for p in spawned]
         finally:
-            replay_launch._render_node_cmd = real_render
+            launch._render_node_cmd = real_render
             restore()
     print("PASS test_multinode_spawn_failure_leaves_no_child")
 
@@ -557,8 +557,8 @@ def test_multinode_interrupt_reaps_children():
     with tempfile.TemporaryDirectory() as td:
         t0 = _build_fixture(td)[0]
         cache = os.path.join(td, "dense_cache")
-        real_render = replay_launch._render_node_cmd
-        real_supervise = replay_launch._supervise
+        real_render = launch._render_node_cmd
+        real_supervise = launch._supervise
         calls = {"n": 0}
 
         def fake_render(node, node_rank, phase, **kw):
@@ -573,11 +573,11 @@ def test_multinode_interrupt_reaps_children():
             raise KeyboardInterrupt("operator Ctrl-C during the run phase")
 
         spawned, restore = _record_spawns()
-        replay_launch._render_node_cmd = fake_render
-        replay_launch._supervise = fake_supervise
+        launch._render_node_cmd = fake_render
+        launch._supervise = fake_supervise
         try:
             try:
-                replay_launch.run_fused_branch_multinode(
+                launch.run_fused_branch_multinode(
                     _multinode_args(td, cache, t0, 2), _ctx(td), t0,
                     ["127.0.0.1", "127.0.0.1"], executor="local")
             except KeyboardInterrupt:
@@ -587,8 +587,8 @@ def test_multinode_interrupt_reaps_children():
             assert spawned and all(p.poll() is not None for p in spawned), \
                 [p.poll() for p in spawned]
         finally:
-            replay_launch._render_node_cmd = real_render
-            replay_launch._supervise = real_supervise
+            launch._render_node_cmd = real_render
+            launch._supervise = real_supervise
             restore()
     print("PASS test_multinode_interrupt_reaps_children")
 
@@ -601,7 +601,7 @@ def test_multinode_run_deadline_kills_sleepers():
     with tempfile.TemporaryDirectory() as td:
         t0 = _build_fixture(td)[0]
         cache = os.path.join(td, "dense_cache")
-        real_render = replay_launch._render_node_cmd
+        real_render = launch._render_node_cmd
 
         def fake_render(node, node_rank, phase, **kw):
             if phase == "preflight":
@@ -609,10 +609,10 @@ def test_multinode_run_deadline_kills_sleepers():
             return {"argv": _sleep_argv(), "env": None}
 
         spawned, restore = _record_spawns()
-        replay_launch._render_node_cmd = fake_render
+        launch._render_node_cmd = fake_render
         try:
             try:
-                replay_launch.run_fused_branch_multinode(
+                launch.run_fused_branch_multinode(
                     _multinode_args(td, cache, t0, 2, run_deadline=5.0),
                     _ctx(td), t0, ["127.0.0.1", "127.0.0.1"],
                     executor="local", preflight_timeout=60.0)
@@ -627,7 +627,7 @@ def test_multinode_run_deadline_kills_sleepers():
             assert spawned and all(p.poll() is not None for p in spawned), \
                 [p.poll() for p in spawned]
         finally:
-            replay_launch._render_node_cmd = real_render
+            launch._render_node_cmd = real_render
             restore()
     print("PASS test_multinode_run_deadline_kills_sleepers")
 
@@ -639,7 +639,7 @@ def test_supervise_deadline_kills_hang():
     sleeper = subprocess.Popen(_sleep_argv(), start_new_session=True)
     started = time.monotonic()
     try:
-        rcs, pending = replay_launch._supervise([sleeper], deadline_s=2.0)
+        rcs, pending = launch._supervise([sleeper], deadline_s=2.0)
         elapsed = time.monotonic() - started
         assert pending == [0] and rcs == {}, (rcs, pending)
         assert sleeper.poll() is not None, "sleeper killed but not reaped"
@@ -664,10 +664,10 @@ def test_confirm_cache_visible_branches():
         key = os.path.join(td, "cluster_ssh_key")
         with open(key, "w", encoding="utf-8") as f:
             f.write("dummy\n")
-        replay_launch._confirm_cache_visible("n0", blob, 1234,
+        launch._confirm_cache_visible("n0", blob, 1234,
                                              executor="local")
         try:
-            replay_launch._confirm_cache_visible("n0", blob, 1235,
+            launch._confirm_cache_visible("n0", blob, 1235,
                                                  executor="local")
         except RuntimeError as e:
             assert "mismatch" in str(e) and "1234" in str(e), str(e)
@@ -687,7 +687,7 @@ def test_confirm_cache_visible_branches():
         try:
             subprocess.run = fake_run(returncode=1, stderr="perm denied")
             try:
-                replay_launch._confirm_cache_visible(
+                launch._confirm_cache_visible(
                     "node1", blob, 1234, ssh_key=key)
             except RuntimeError as e:
                 assert "rc=1" in str(e), str(e)
@@ -697,7 +697,7 @@ def test_confirm_cache_visible_branches():
             subprocess.run = fake_run(
                 exc=subprocess.TimeoutExpired(cmd="ssh", timeout=5))
             try:
-                replay_launch._confirm_cache_visible(
+                launch._confirm_cache_visible(
                     "node1", blob, 1234, ssh_key=key)
             except RuntimeError as e:
                 assert "timed out" in str(e), str(e)
@@ -705,11 +705,11 @@ def test_confirm_cache_visible_branches():
             else:
                 raise AssertionError("probe timeout accepted")
             subprocess.run = fake_run(stdout=" Warning: motd\n1234\n")
-            replay_launch._confirm_cache_visible("node1", blob, 1234,
+            launch._confirm_cache_visible("node1", blob, 1234,
                                                  ssh_key=key)
             subprocess.run = fake_run(stdout="hello\nworld\n")
             try:
-                replay_launch._confirm_cache_visible(
+                launch._confirm_cache_visible(
                     "node1", blob, 1234, ssh_key=key)
             except RuntimeError as e:
                 assert "unparseable probe output" in str(e), str(e)
@@ -730,7 +730,7 @@ def test_ssh_transport_and_probe_argv():
         key = os.path.join(td, "cluster_ssh_key")
         with open(key, "w", encoding="utf-8") as f:
             f.write("dummy\n")
-        probe = replay_launch._cache_probe_argv("node1", "/w/cache/x.pt",
+        probe = launch._cache_probe_argv("node1", "/w/cache/x.pt",
                                                 ssh_key=key)
         assert probe[0] == "ssh" and "root@node1" in probe, probe
         assert probe[probe.index("-i") + 1] == key, probe
@@ -741,7 +741,7 @@ def test_ssh_transport_and_probe_argv():
         p = "import os, sys; print(os.path.getsize(sys.argv[1]))"
         assert probe[-1] == (f"python3 -c {shlex.quote(p)} "
                              f"{shlex.quote('/w/cache/x.pt')}"), probe[-1]
-        render = replay_launch._render_node_cmd(
+        render = launch._render_node_cmd(
             "node1", 1, "run", sga_root="/w/sga", master="node1", port=1,
             pf_port=2, local_shards=1, world=1, device="cpu", cfg_b64="x",
             frag_path="/tmp/f.pt", pf_timeout=30.0, executor="ssh",
@@ -758,7 +758,7 @@ def test_cli_forwards_ssh_key_and_nodes():
     """The dispatch forwards --ssh-key into the launcher along with the
     normalized node list."""
     seen = {}
-    real = replay_launch.run_fused_branch_multinode
+    real = launch.run_fused_branch_multinode
 
     def fake(args, ctx, t0, nodes, **kw):
         seen["nodes"] = list(nodes)
@@ -771,13 +771,13 @@ def test_cli_forwards_ssh_key_and_nodes():
     with tempfile.TemporaryDirectory() as td:
         t0 = _build_fixture(td)[0]
         cache = os.path.join(td, "dense_cache")
-        replay_launch.run_fused_branch_multinode = fake
+        launch.run_fused_branch_multinode = fake
         try:
             report = _run(_base_args(td, cache, t0,
                                      ["--nodes", "n1,n2",
                                       "--ssh-key", "/tmp/fake_key"]))
         finally:
-            replay_launch.run_fused_branch_multinode = real
+            launch.run_fused_branch_multinode = real
     assert seen["nodes"] == ["n1", "n2"], seen
     assert seen["ssh_key"] == "/tmp/fake_key", seen
     assert report["config"]["nodes"] == ["n1", "n2"], report["config"]
@@ -810,22 +810,22 @@ def test_relative_dense_cache_normalized():
         foreign = os.path.join(td, "foreign_cwd")
         os.makedirs(foreign)
         seen = {}
-        real_confirm = replay_launch._confirm_cache_visible
+        real_confirm = launch._confirm_cache_visible
 
         def fake_confirm(node, cache_path, expected_bytes, **kw):
             seen["path"] = cache_path
             return real_confirm(node, cache_path, expected_bytes, **kw)
 
-        replay_launch._confirm_cache_visible = fake_confirm
+        launch._confirm_cache_visible = fake_confirm
         prev = os.getcwd()
         os.chdir(foreign)
         try:
-            out = replay_launch.run_fused_branch_multinode(
+            out = launch.run_fused_branch_multinode(
                 _multinode_args(td, "rel_cache", t0, 2), _ctx(td), t0,
                 ["127.0.0.1", "127.0.0.1"], executor="local")
         finally:
             os.chdir(prev)
-            replay_launch._confirm_cache_visible = real_confirm
+            launch._confirm_cache_visible = real_confirm
         assert out["replay"]["dense_cache_hit"] is False
         assert os.path.isabs(seen["path"]), seen
         assert seen["path"] == os.path.join(foreign, "rel_cache",

@@ -41,11 +41,10 @@ cd SGA && source env.sh
 - `sga/launcher/` — multi-node ssh launcher for the training path
   (ssh + torchrun + megatron). Job control goes through
   `run.py` + hydra.
-- `sga/replay.py`, `sga/replay_fused.py` — offline replay. Record one
-  training window, then evaluate any score × ratio × cycle-length
-  configuration offline. The fused engine advances a whole config group
-  in a single pass over the window, sharded across GPUs, with an exact
-  distributed top-k and a reusable dense-reference cache.
+- `sga/replay/` — trace recording, offline replay, endpoint export and
+  fixed-sample validation. The fused engine advances a whole config group
+  in a single pass over the window, sharded across GPUs, with shared
+  selection implementations and a reusable dense-reference cache.
 - `experiments/example/` — a runnable single-node walkthrough of the
   full workflow: dense trace capture, offline replay, and a sparse
   training run.
@@ -107,6 +106,19 @@ the `sga:` keys. `experiments/example/` walks the whole
 trace → replay → sparse-run workflow end to end.
 
 ## Offline replay (fused)
+
+`sga.replay` is the only supported replay namespace. Its `fused`, `kernels`,
+`launch`, `export`, `trace`, `convert` and `evaluate` modules contain the
+corresponding mechanisms. Use `python -m sga.replay` for replay and
+`python -m sga.replay.convert` for conversion; replay arguments and behavior
+are unchanged. Flat sibling modules and direct-file entry points are not
+supported.
+
+Endpoint export and model validation are separate stages. Exported
+weights can be evaluated through the training entry's fixed-sample
+validation adapter; candidate selection in the loss-guided experiment
+uses those validation losses. The scan report also retains parameter
+distortion diagnostics and does not itself run model validation.
 
 Scheme research needs the answer to "what would training look like
 under a different selection scheme?" many times over. Record a training
