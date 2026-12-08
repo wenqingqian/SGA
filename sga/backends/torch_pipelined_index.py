@@ -162,7 +162,7 @@ class CompactLaunch:
     """
 
     __slots__ = ("values", "bounds", "pack_ready", "ar_done", "side_done",
-                 "_support", "_ranges", "refs", "_release")
+                 "_support", "_ranges", "_block_ranges", "refs", "_release")
 
     def __init__(self, values, bounds, ar_done, side_done, support,
                  pack_ready=(), refs=(), release=None):
@@ -175,6 +175,7 @@ class CompactLaunch:
         self.side_done = side_done
         self._support = support
         self._ranges = None
+        self._block_ranges = None
 
     @property
     def ranges(self) -> tuple:
@@ -185,6 +186,18 @@ class CompactLaunch:
         if self._ranges is None:
             self._ranges = build_aligned_ranges(self._support, self.bounds)
         return self._ranges
+
+    @property
+    def block_ranges(self) -> tuple:
+        """Ranges with geometric compact intervals for block-clip norms.
+
+        This is a separate lazy path so global clipping never pays for the
+        geometric lookup. Communication bounds and event dependencies are
+        identical to ``ranges``.
+        """
+        if self._block_ranges is None:
+            self._block_ranges = self._support.clip_ranges(self.bounds)
+        return self._block_ranges
 
     @staticmethod
     def _wait(events, stream):

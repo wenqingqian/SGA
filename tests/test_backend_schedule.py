@@ -19,7 +19,8 @@ from sga import backend_timer
 from sga.backends.aligned_ranges import (RANGE_BLOCK, AlignedRange,
                                          build_aligned_ranges,
                                          validate_aligned_ranges)
-from sga.backends.torch_pipelined_index import TorchPipelinedIndexBackend
+from sga.backends.torch_pipelined_index import (CompactLaunch,
+                                                TorchPipelinedIndexBackend)
 from sga.config import set_args
 from sga.config.validation import sga_defaults, validate_sga_args
 from sga.plugins.optimizer import adamw
@@ -523,6 +524,81 @@ def test_aligned_ranges_cut_before_each_slice_and_depend_on_neighbors():
     assert r0.dense_lo == 0 and r1.dense_hi == n and r0.dense_hi == r1.dense_lo
     assert all(r.dense_lo % RANGE_BLOCK == 0 for r in (r0, r1))
     assert validate_aligned_ranges((r0, r1), support, bounds)
+
+
+def test_aligned_ranges_geometric_compact_bounds_cross_slice_boundaries():
+    n = 10000
+    support = _support([5, 2500, 8500, 9000, 9500, 9999], n)
+    bounds = ((0, 3), (3, 6))
+    r0, r1 = build_aligned_ranges(support, bounds, include_compact=True)
+    # Coordinate 8500 belongs to communication slice 0 but dense range 1.
+    assert r0 == AlignedRange(0, 3, 0, 8192, (0,), 0, 2)
+    assert r1 == AlignedRange(3, 6, 8192, n, (0, 1), 2, 6)
+    assert support.idx[r0.compact_lo:r0.compact_hi].tolist() == [5, 2500]
+    assert support.idx[r1.compact_lo:r1.compact_hi].tolist() == [
+        8500, 9000, 9500, 9999]
+    assert validate_aligned_ranges((r0, r1), support, bounds)
+
+    # A geometric range can be selected-empty even though its communication
+    # slice is nonempty: its coefficient is then exactly one.
+    empty = _support([1500, 1600], 4096)
+    e0, e1 = build_aligned_ranges(empty, ((0, 1), (1, 2)), include_compact=True)
+    assert (e0.compact_lo, e0.compact_hi) == (0, 0)
+    assert (e1.compact_lo, e1.compact_hi) == (0, 2)
+    assert e0.hi > e0.lo  # communication slice 0 still owns index 1500
+
+
+def test_block_ranges_do_not_build_global_ranges_first(monkeypatch):
+    support = _support([5, 2500, 8500, 9000], 10000)
+    bounds = ((0, 2), (2, 4))
+    handle = CompactLaunch(
+        torch.randn(4), bounds, (None, None), None, support)
+    ranges = handle.block_ranges
+    assert handle._ranges is None
+    assert handle._block_ranges is ranges
+    assert [(r.compact_lo, r.compact_hi) for r in ranges] == [(0, 2), (2, 4)]
+
+    # Later launches in the same support cycle reuse the immutable geometry.
+    # A new support (reselection) or new bounds must compute fresh metadata.
+    other = CompactLaunch(
+        torch.randn(4), bounds, (None, None), None, support)
+    def cache_miss(*_args, **_kwargs):
+        raise AssertionError("cache miss")
+    monkeypatch.setattr(
+        "sga.backends.aligned_ranges.build_aligned_ranges", cache_miss)
+    assert other.block_ranges is ranges
+    reselected = BucketSupport(support.mask_u8.clone())
+    with pytest.raises(AssertionError, match="cache miss"):
+        CompactLaunch(
+            torch.randn(4), bounds, (None, None), None, reselected).block_ranges
+    with pytest.raises(AssertionError, match="cache miss"):
+        CompactLaunch(
+            torch.randn(4), ((0, 1), (1, 4)), (None, None), None,
+            support).block_ranges
+
+
+def test_block_ranges_reuse_existing_directory_table(monkeypatch):
+    support = _support([5, 2500, 8500, 9000], 10000)
+    bounds = ((0, 2), (2, 4))
+    idx = support.idx
+    keys = torch.arange(0, 10000 + 2048, RANGE_BLOCK, dtype=idx.dtype)
+    support._dir_table = torch.searchsorted(idx, keys)
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("searchsorted ran despite the cached directory table")
+    monkeypatch.setattr(torch, "searchsorted", forbidden)
+    ranges = build_aligned_ranges(support, bounds, include_compact=True)
+    assert [(r.compact_lo, r.compact_hi) for r in ranges] == [(0, 2), (2, 4)]
+    assert validate_aligned_ranges(ranges, support, bounds)
+
+
+def test_aligned_ranges_single_slice_and_empty_selection_have_compact_bounds():
+    n = 10000
+    support = _support([5, 2500, 9999], n)
+    assert build_aligned_ranges(support, ((0, 3),), include_compact=True) == (
+        AlignedRange(0, 3, 0, n, (0,), 0, 3),)
+    empty = BucketSupport(torch.zeros(n, dtype=torch.uint8))
+    assert build_aligned_ranges(empty, (), include_compact=True) == (
+        AlignedRange(0, 0, 0, n, (), 0, 0),)
 
 
 def test_aligned_ranges_cover_the_bucket_for_random_supports():

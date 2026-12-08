@@ -245,6 +245,10 @@ class BucketSupport:
     # of the bucket shares one build, amortized over the cycle's sparse
     # steps.
     _dir_table: torch.Tensor = field(default=None, repr=False)
+    # Block-clip aligned ranges (derived lazily per communication bounds).
+    # The support itself is the cycle: reselection creates a new object and
+    # therefore a new cache, so no cross-cycle invalidation hook is needed.
+    _clip_ranges: dict = field(default_factory=dict, repr=False)
 
     @property
     def count(self) -> int:
@@ -340,6 +344,20 @@ class BucketSupport:
             from sga.plugins.optimizer.adamw import build_dir_table
             self._dir_table = build_dir_table(self.idx, self.count)
         return self._dir_table
+
+    def clip_ranges(self, bounds):
+        """Immutable block-clip ranges for one communication partition.
+
+        The cache key includes the bounds, while this support object supplies
+        the cycle identity. Lazy backend import keeps support independent of
+        the backend package during module import.
+        """
+        key = tuple(bounds)
+        if key not in self._clip_ranges:
+            from sga.backends.aligned_ranges import build_aligned_ranges
+            self._clip_ranges[key] = build_aligned_ranges(
+                self, key, include_compact=True)
+        return self._clip_ranges[key]
 
     @property
     def split(self) -> int:

@@ -630,6 +630,7 @@ class SGAEngine:
         fix as the joined clip service.
         """
         clip_grad = getattr(mp_opt.config, "clip_grad", 0.0)
+        block_norm = self._clip_scope == "block" and clip_grad > 0.0
         total_norm_sq = None
         cur = (torch.cuda.current_stream()
                if torch.cuda.is_available() else None)
@@ -641,7 +642,8 @@ class SGAEngine:
             if (handle is not None and values is not None
                     and values.numel() > 0):
                 try:
-                    ranges = handle.ranges
+                    ranges = (handle.block_ranges if block_norm
+                              else handle.ranges)
                 except ValueError as error:
                     text = str(error)
                     if ("at least one selected" not in text
@@ -668,10 +670,9 @@ class SGAEngine:
                         if event is not None:
                             cur.wait_event(event)
                 coeff = 1.0
-                if (self._clip_scope == "block" and clip_grad > 0.0
-                        and aligned.hi > aligned.lo):
+                if block_norm and aligned.compact_hi > aligned.compact_lo:
                     range_sq = self._range_norm_sq(
-                        values[aligned.lo:aligned.hi])
+                        values[aligned.compact_lo:aligned.compact_hi])
                     coeff = self._block_coeff(range_sq, clip_grad)
                 self.opt.sparse_range_step(
                     ctx, bs, aligned.dense_lo, aligned.dense_hi, coeff)
