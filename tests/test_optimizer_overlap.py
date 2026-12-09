@@ -11,7 +11,7 @@ import torch
 
 from sga.backends.aligned_ranges import build_aligned_ranges
 from sga.backends.torch_pipelined_index import CompactLaunch
-from sga.engine import SGAEngineError
+from sga.engine import SGAEngine, SGAEngineError
 from sga.plugins.optimizer import OptContext, ParamRecord
 from sga.support import BucketSupport, Support
 from test_engine_unit import (
@@ -451,6 +451,42 @@ def test_blocking_launch_environment_disables_overlap(monkeypatch, variable):
     engine, mp, args = _eligibility_fixture(monkeypatch)
     monkeypatch.setenv(variable, "1")
     assert not engine._overlap_eligible(6)
+
+
+def test_capability_verdict_is_cached_while_step_gates_apply(monkeypatch):
+    engine, mp, args = _eligibility_fixture(monkeypatch)
+    calls = []
+    check = SGAEngine._check_overlap_capability
+
+    def counted(self):
+        calls.append(1)
+        return check(self)
+
+    monkeypatch.setattr(SGAEngine, "_check_overlap_capability", counted)
+    engine._trace = SimpleNamespace(wants=lambda step: (step == 7, step == 7))
+    assert engine._overlap_eligible(6)
+    assert engine._overlap_eligible(6)
+    assert len(calls) == 1
+    assert not engine._overlap_eligible(7)
+    assert len(calls) == 1
+
+
+def test_alias_validation_is_cached_until_a_new_optimizer(monkeypatch):
+    engine, chunk, mp, _ = _fixture(monkeypatch)
+    engine._overlap_alias_validated.clear()
+    engine._overlap_capability = None
+    calls = []
+    engine._validate_overlap_aliases = (
+        lambda opt, prepared=False: calls.append(prepared))
+    engine._ensure_overlap_aliases(mp, prepared=True)
+    engine._ensure_overlap_aliases(mp, prepared=True)
+    engine._ensure_overlap_aliases(mp)
+    engine._ensure_overlap_aliases(mp)
+    assert calls == [True, False]
+    engine._overlap_capability = ("sentinel", True, None)
+    engine._unwrap_optimizer(_FakeMPOpt(chunk))
+    assert not engine._overlap_alias_validated
+    assert engine._overlap_capability is None
 
 
 def test_alias_validation_checks_bucket_offset_and_shared_storage(monkeypatch):

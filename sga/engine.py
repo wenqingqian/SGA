@@ -73,6 +73,20 @@ from sga.shadow import readonly_score
 from sga.support import BucketSupport, IndexPool, Support
 from sga.replay.trace import TraceCollector
 
+# Optimizer-overlap capability inputs shared by the static check and its
+# fingerprint.
+_OVERLAP_TAIL_ARGS = (
+    "calculate_per_token_loss", "vision_pretraining",
+    "fine_grained_activation_offloading", "activation_offload",
+    "dump_recompute", "dump_recompute_activations", "conditional_embedder",
+    "flextron", "save_wgrads")
+_OVERLAP_TOPO_ARGS = (
+    "pipeline_model_parallel_size", "tensor_model_parallel_size",
+    "context_parallel_size", "expert_model_parallel_size")
+_OVERLAP_CHUNK_FLAGS = (
+    "has_cond_embedder", "fine_grained_activation_offloading",
+    "dump_recompute", "moe_router_enable_expert_bias")
+
 
 class SGAEngineError(RuntimeError):
     """Raised on cross-rank inconsistency or contract violations."""
@@ -246,6 +260,13 @@ class SGAEngine:
         self._compact_values_step = None
         self._compact_handles = {}
         self._optimizer_overlap = False
+        # Structural overlap contract: the alias/span validation runs once per
+        # (optimizer, prepared) state and the cross-rank capability vote once
+        # per stable capability state. Both are pure functions of the attached
+        # buckets and the optimizer wrapper. attach() or a rebuilt optimizer
+        # clears them.
+        self._overlap_alias_validated = set()
+        self._overlap_capability = None   # (fingerprint, eligible, reason)
         self._clip_scope = cfg.sga_clip_scope
         self._payload_sq = None          # certificate local sums (global scope)
         self._step_avg = False           # average_in_collective of this step
@@ -352,6 +373,10 @@ class SGAEngine:
         if id(model_chunk) in self._chunks:
             return
         self._chunks[id(model_chunk)] = model_chunk
+        # New chunk => new bucket/param structure. Re-run the overlap contract
+        # on the next sparse step instead of trusting stale cached pointers.
+        self._overlap_alias_validated.clear()
+        self._overlap_capability = None
 
         # bucket -> owning buffer (extra_main_grads live on the buffer).
         buffer_of = {}
@@ -775,7 +800,7 @@ class SGAEngine:
         overlap_ctx = None
         per_range_update = False
         if self._optimizer_overlap:
-            self._validate_overlap_aliases(mp_opt, prepared=True)
+            self._ensure_overlap_aliases(mp_opt, prepared=True)
             # Refresh initializes state and advances the shared step: every
             # failure from here is an irreversible partial optimizer step.
             self._overlap_mutating = True
@@ -1291,6 +1316,13 @@ class SGAEngine:
                 print(f"[SGA] {message}", flush=True)
 
     def _validate_overlap_aliases(self, mp_opt, prepared=False):
+        """Assert the optimizer-overlap alias contract (pure checker).
+
+        ``prepared=False`` checks ``model.main_grad`` before prepare_grads,
+        and ``prepared=True`` checks ``main.grad`` after the copy into the
+        FP32 twins. The hot path goes through ``_ensure_overlap_aliases`` so
+        the O(params^2) span check does not run on every sparse step.
+        """
         spans = []
         if len(mp_opt.float16_groups) != len(mp_opt.fp32_from_float16_groups):
             raise SGAEngineError("optimizer overlap: mismatched optimizer groups")
@@ -1327,9 +1359,110 @@ class SGAEngine:
                         "pipeline_parallel")):
                     raise SGAEngineError("optimizer overlap: shared/tail-consumer parameter")
 
+    def _ensure_overlap_aliases(self, mp_opt, prepared=False):
+        """Validate each alias state at most once per attached structure.
+
+        The check is structural: dtypes, bucket offsets and storage spans are
+        fixed until attach() rebuilds the buckets (it clears the cache).
+        Cache key is ``(optimizer identity, prepared)`` because prepare_grads
+        moves the gradient the optimizer consumes from model.main_grad to
+        main.grad, and a rebuilt optimizer must be re-validated.
+        """
+        key = (id(mp_opt), bool(prepared))
+        if key not in self._overlap_alias_validated:
+            self._validate_overlap_aliases(mp_opt, prepared=prepared)
+            self._overlap_alias_validated.add(key)
+
+    def _overlap_capability_fingerprint(self):
+        """Identity signature of the optimizer-overlap capability inputs.
+
+        Used only to notice an input object being swapped mid-run. A return
+        of None forces a full re-check. Production capability inputs are
+        build-time constants, so this signature is stable per step and the
+        expensive checks + cross-rank vote run once.
+        """
+        try:
+            from megatron.training import get_args, get_timers
+            args = get_args()
+            mp = self._mp_opt
+            chunk_cfgs = tuple(
+                (id(cfg), tuple(bool(getattr(cfg, key, False))
+                                for key in _OVERLAP_CHUNK_FLAGS))
+                for cfg in (getattr(c, "config", None) for c in self._chunks.values())
+                if cfg is not None)
+            return (
+                id(mp), id(type(mp)),
+                id(getattr(mp.config, "timers", None)),
+                id(get_timers()),
+                id(getattr(mp, "grad_scaler", None)),
+                bool(getattr(mp, "is_stub_optimizer", False)),
+                id(getattr(getattr(mp, "prepare_grads", None), "__func__", None)),
+                id(getattr(getattr(mp, "_copy_model_grads_to_main_grads", None),
+                           "__func__", None)),
+                id(self.opt),
+                id(getattr(getattr(self.opt, "sparse_range_step", None),
+                           "__func__", None)),
+                backend_timer.active(),
+                bool(self.backend.resolved_schedule == "concurrent"
+                     and self.backend.step_join),
+                getattr(args, "timing_log_level", None),
+                getattr(args, "empty_unused_memory_level", 0),
+                tuple(bool(getattr(args, k, False)) for k in _OVERLAP_TAIL_ARGS),
+                tuple(getattr(args, k, 1) for k in _OVERLAP_TOPO_ARGS),
+                tuple(os.environ.get(k, "0") for k in
+                      ("CUDA_LAUNCH_BLOCKING", "TORCH_NCCL_BLOCKING_WAIT")),
+                chunk_cfgs,
+            )
+        except (ImportError, AttributeError, TypeError, AssertionError):
+            return None
+
     def _overlap_eligible(self, step):
         if getattr(self.backend, "join_request", None) != "optimizer":
             return False
+        # Capability is a build-time property: the static checks, the alias
+        # contract and the cross-rank vote run once. The fingerprint only
+        # guards against an input object being swapped mid-run (tests/debug).
+        # Real capability inputs change on every rank together, so a genuine
+        # change re-votes on all ranks in the same collective.
+        fingerprint = self._overlap_capability_fingerprint()
+        cached = self._overlap_capability
+        if cached is None or fingerprint is None or cached[0] != fingerprint:
+            eligible, reason = self._check_overlap_capability()
+            self._overlap_capability = (fingerprint, eligible, reason)
+        else:
+            _, eligible, reason = cached
+        if eligible:
+            # Per-step gates: cheap, and they can change between steps
+            # (full/forced/shadow flags, trace windows, lazily built masks).
+            if self._shadow or self._step_full or self._step_forced:
+                eligible, reason = False, "full/forced/shadow step"
+            elif self._trace is not None and any(self._trace.wants(step)):
+                eligible, reason = False, (
+                    "trace requests pre-commit state or gradients")
+            elif any(getattr(bs, "active_mask_u8", None) is None
+                     for bs in self._bucket_states):
+                # The certificate's payload bound and the per-block
+                # coefficients both read compact values. A mask-less bucket
+                # has none, so the overlap path would silently omit its
+                # gradient from the clip decision.
+                eligible, reason = False, (
+                    "mask-less bucket (no compact payload to clip)")
+        if not eligible:
+            self._overlap_log(reason or "peer capability",
+                              "optimizer overlap disabled; concurrent joined "
+                              "fallback: " + (reason or "peer capability rejection"))
+        return eligible
+
+    def _check_overlap_capability(self):
+        """Static overlap capability checks + one cross-rank vote.
+
+        Runs on the first sparse step (and whenever the fingerprint changes).
+        The checks inspect optimizer wrappers, args/env, timers and the
+        structural alias contract. None can change without a new
+        attach()/optimizer build. Per-step gates live in ``_overlap_eligible``.
+        Returns ``(eligible, reason)``. A peer rejection leaves ``reason`` as
+        the local verdict (possibly None).
+        """
         reason = None
         try:
             from megatron.training import get_args, get_timers
@@ -1338,9 +1471,7 @@ class SGAEngine:
                 Float16OptimizerWithFloat16Params, MixedPrecisionOptimizer)
             args = get_args()
             mp = self._mp_opt
-            if self._shadow or self._step_full or self._step_forced:
-                reason = "full/forced/shadow step"
-            elif type(mp) is not Float16OptimizerWithFloat16Params:
+            if type(mp) is not Float16OptimizerWithFloat16Params:
                 reason = "canonical Float16OptimizerWithFloat16Params required"
             elif (mp.grad_scaler is not None or mp.is_stub_optimizer
                   or getattr(mp.prepare_grads, "__func__", None)
@@ -1350,13 +1481,6 @@ class SGAEngine:
                 reason = "scaler/stub/unknown prepare wrapper"
             elif not callable(getattr(self.opt, "sparse_range_step", None)):
                 reason = "optimizer has no per-range compact capability"
-            elif any(getattr(bs, "active_mask_u8", None) is None
-                     for bs in self._bucket_states):
-                # The certificate's payload bound and the per-block
-                # coefficients both read compact values; a mask-less bucket
-                # has none, so the overlap path would silently omit its
-                # gradient from the clip decision.
-                reason = "mask-less bucket (no compact payload to clip)"
             elif backend_timer.active():
                 reason = "backend timer synchronizes communication"
             elif getattr(args, "timing_log_level", None) != 0:
@@ -1367,19 +1491,11 @@ class SGAEngine:
             elif any(os.environ.get(key, "0") != "0" for key in
                      ("CUDA_LAUNCH_BLOCKING", "TORCH_NCCL_BLOCKING_WAIT")):
                 reason = "blocking CUDA/NCCL launch environment"
-            elif self._trace is not None and any(self._trace.wants(step)):
-                reason = "trace requests pre-commit state or gradients"
             elif getattr(args, "empty_unused_memory_level", 0) != 0:
                 reason = "empty_unused_memory_level must be 0"
-            elif any(getattr(args, key, False) for key in (
-                    "calculate_per_token_loss", "vision_pretraining",
-                    "fine_grained_activation_offloading", "activation_offload",
-                    "dump_recompute", "dump_recompute_activations",
-                    "conditional_embedder", "flextron", "save_wgrads")):
+            elif any(getattr(args, key, False) for key in _OVERLAP_TAIL_ARGS):
                 reason = "unsupported gradient tail consumer"
-            elif any(getattr(args, key, 1) != 1 for key in (
-                    "pipeline_model_parallel_size", "tensor_model_parallel_size",
-                    "context_parallel_size", "expert_model_parallel_size")):
+            elif any(getattr(args, key, 1) != 1 for key in _OVERLAP_TOPO_ARGS):
                 reason = "optimizer overlap requires DP-only topology"
             else:
                 timers = get_timers()
@@ -1388,9 +1504,8 @@ class SGAEngine:
                     config = getattr(chunk, "config", None)
                     if config is not None:
                         timer_sets.append(getattr(config, "timers", None))
-                        if any(getattr(config, key, False) for key in (
-                                "has_cond_embedder", "fine_grained_activation_offloading",
-                                "dump_recompute", "moe_router_enable_expert_bias")):
+                        if any(getattr(config, key, False)
+                               for key in _OVERLAP_CHUNK_FLAGS):
                             reason = "unsupported model gradient tail consumer"
                 names = ("all-grads-sync", "forward-backward", "optimizer",
                          "optimizer-copy-to-main-grad")
@@ -1398,7 +1513,7 @@ class SGAEngine:
                        for ts in timer_sets if ts is not None for name in names):
                     reason = "actual L1 timer is not DummyTimer"
                 elif reason is None:
-                    self._validate_overlap_aliases(mp)
+                    self._ensure_overlap_aliases(mp)
         except (ImportError, AttributeError, TypeError, AssertionError, SGAEngineError) as exc:
             reason = str(exc)
         # A local capability failure must not send ranks down different
@@ -1411,11 +1526,7 @@ class SGAEngine:
             torch.distributed.all_reduce(vote, op=torch.distributed.ReduceOp.MIN,
                                          group=group)
             eligible = bool(vote.item())
-        if not eligible:
-            self._overlap_log(reason or "peer capability",
-                              "optimizer overlap disabled; concurrent joined "
-                              "fallback: " + (reason or "peer capability rejection"))
-        return eligible
+        return eligible, reason
 
     def _unwrap_optimizer(self, optimizer):
         """Unwrap ChainedOptimizer-of-1 (get_megatron_optimizer ALWAYS chains,
@@ -1441,6 +1552,10 @@ class SGAEngine:
             "adam_w_mode, enforced at build time), got "
             f"{type(torch_opt).__name__}"
         )
+        if self._mp_opt is not inner:
+            # A rebuilt optimizer invalidates the structural overlap caches.
+            self._overlap_alias_validated.clear()
+            self._overlap_capability = None
         self._mp_opt = inner
         self._optimizer_wrapper = optimizer
         return inner
