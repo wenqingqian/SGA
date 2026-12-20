@@ -1,0 +1,79 @@
+{
+  "schema": "topk-optimization-contribution-case-v1",
+  "status": "COMPLETE_ALL_THREE_RUNS_AND_TRANSITIONS_PASS",
+  "completion": {
+    "utc": "2026-11-28T02:15:37Z",
+    "summary": "topk_contribution_dp32_llama_r20/summary.json",
+    "summary_sha256": "efbc03d29283cd2949fbb4ae4233580c09a861ff2ae4979cb2f73ad76a6a3927",
+    "frozen_sga_commit": "c3fb12e4acaedc94203a279326a0277885c11a75",
+    "total_ms": {
+      "T0": 45.70950530723289,
+      "T1": 40.10115225050185,
+      "T2": 39.36425148292824,
+      "T3": 38.32359824003996
+    },
+    "delta_ms": {
+      "fuse": 5.608353056731048,
+      "pack_ar": 0.7369007675736038,
+      "opt_ar": 1.0406532428882709
+    },
+    "cell_pass": true,
+    "all_transitions_resolvable": true
+  },
+  "scope": "one Llama3-1B ratio=0.20 DP32 direct communication+optimizer case; native single flat FP32 bucket, real abs_m support, synthetic FP32 payload; no selection, full training, convergence or production-adoption claim",
+  "execution_gate": {
+    "completion_file": "tmp_1.md must contain \u5df2\u5b8c\u6210",
+    "nodes": "four explicitly selected healthy A100 nodes, eight GPUs per node",
+    "quiet": "three GPU samples at 120-second intervals and zero-delta IB counters on every node before every job",
+    "locks": "one .locks/resource-<ip> owner per selected node, released after every job"
+  },
+  "arms": {
+    "T0": "baseline: V0 writeback slice=1 pack -> AllReduce -> unpack + masked-clear AdamW",
+    "T1": "fused_compact: V0 compact slice=1 pack -> AllReduce + full compact dir-table AdamW",
+    "T2": "reference_ours: V2 compact frozen slices with pack/AR overlap + sequential full compact dir-table AdamW",
+    "T3": "candidate: identical V2 pack/AR schedule + aligned ready-range compact AdamW with explicit contributing-AR waits",
+    "auxiliary": "dense, baseline_aa, fused_aa, reference_aa, candidate_sliced_serial, candidate_aa"
+  },
+  "attribution": {
+    "delta_fuse": "T0-T1",
+    "delta_pack_ar": "T1-T2; the whole V2 pack/AR stack increment, not a claim that only one source line changed",
+    "delta_opt_ar": "T2-T3",
+    "identity": "T0-T3=delta_fuse+delta_pack_ar+delta_opt_ar",
+    "run_aggregation": "compute deltas per fresh run, then arithmetic mean over three runs; retain negative and unresolved contributions"
+  },
+  "envelope": {
+    "identity": "T=C_envelope+R_noncomm",
+    "C_envelope": "first pack start to last AR completion in the same direct-total window",
+    "R_noncomm": "T-C_envelope, including naive unpack and all exposed optimizer tail",
+    "critical_rank": "select by direct-total trim90 only; reuse that rank and its iteration indices for every component",
+    "naive_stages": "pack, AllReduce, unpack and optimizer are timed by boundaries in the same total window"
+  },
+  "timing": {
+    "warmup": 25,
+    "timed_iters": 120,
+    "per_rank_trim": "sorted[15:105]",
+    "aggregate": "rank-MAX of rank-local trimmed means; component summaries reuse the critical rank and trim indices",
+    "run_order": "baseline/baseline_aa/fused/fused_aa/reference/reference_aa/serial/candidate/candidate_aa; reverse the complete block for run_id=2",
+    "runs": [
+      1,
+      2,
+      3
+    ],
+    "ratio": 0.2,
+    "model": "llama"
+  },
+  "validity": {
+    "numeric_before_performance": "small instrumented-naive versus V0 end-state gate, existing aligned two-step/canary/completion gates, and real-geometry ratio gate",
+    "aa": "absolute direct-total difference between each main arm and its same-run A/A arm",
+    "transition_resolvable": "abs(delta) exceeds max(A/A of the two adjacent arms)",
+    "run_pass": "delta is positive and exceeds the adjacent A/A noise",
+    "cell_pass": "all three transitions pass in all three fresh runs; reporting does not depend on cell_pass",
+    "failure": "missing rows, non-DP32, smoke, failed numeric gates, incomplete envelopes or attribution identity mismatch rejects the summary"
+  },
+  "output": {
+    "numeric": "topk_contribution_dp32_llama_r20/numeric/harness_result.json",
+    "runs": "topk_contribution_dp32_llama_r20/run<1..3>/harness_result.json",
+    "summary": "topk_contribution_dp32_llama_r20/summary.json",
+    "source_binding": "all raw source SHA256 values are recorded by the summarizer"
+  }
+}

@@ -1,0 +1,137 @@
+{
+  "schema": "tpi-multibucket-ar-preregistration-v1",
+  "date": "2026-11-09",
+  "status": "DP8_NUMERIC_SMOKE_PASS_FORMAL_GPU_TIMING_NOT_RUN",
+  "scope": "dp32 compact-values pure-AR schedule precheck after real-class-path runtime layout echo; no pack, optimizer, training-quality, direct reference_figure or production-adoption claim",
+  "measurement_status": {
+    "geometry": "MEASURED_RUNTIME_ENGINE_LAYOUT_CPU_REPLAY",
+    "runtime_bucket_echo": "PASS_CPU_REAL_CLASS_PATH_FRESH_ATTACH_NOT_RUN",
+    "ar_wall_time": "NOT_MEASURED",
+    "f_bucket": "NOT_IDENTIFIED_MODEL_TERM",
+    "f_wave": "NOT_IDENTIFIED_MODEL_TERM",
+    "speedup_or_adoption": "NOT_MEASURED"
+  },
+  "assets": {
+    "geometry": {
+      "path": "multibucket_geometry.json",
+      "sha256": "6f91e1b0a7f1bc7acf4e760f30ecf5ca1f7e4cd67157d0bfe3bc67de23a2ca3d"
+    },
+    "runtime_echo": {
+      "path": "multibucket_runtime_echo.json",
+      "sha256": "d2d7e6bce8af987ebf5f848ed10571c4f1ba15043c136071336b4d540a779f26"
+    },
+    "echo_generator": {
+      "path": "../scripts/echo_multibucket_runtime.py",
+      "sha256": "99a1ba7a02f124df6396d793394c95e89b4071b29499bfb12bf1152115e9ccb6"
+    },
+    "cpu_selftest_script": {
+      "path": "../scripts/selftest_multibucket_ar.py",
+      "sha256": "881fc89b202392232fb3ab4a810250b4e377fe2452233db3423f32305e96fcb1"
+    },
+    "cpu_selftest_result": {
+      "path": "multibucket_cpu_selftests.json",
+      "sha256": "5e7336fb8b8566f4e45a77c717350b9cb4e3a924c17faa1c64091cdbc712443f"
+    },
+    "harness": {
+      "path": "../scripts/probe_multibucket_ar.py",
+      "sha256": "d11e79aa43348f21a460833d749fc0312cf8d66f35be4b5930fae48eee006882"
+    },
+    "judge": {
+      "path": "../scripts/judge_multibucket_ar.py",
+      "sha256": "89d8497d966add483a7b1f38a793feb39aeb4c1fddffce6d0bc81f3c435e29ec"
+    },
+    "launcher": {
+      "path": "../scripts/run_multibucket_ar.sh",
+      "sha256": "d4be3456fee5d03966230965e66ce41f17908d865c3b7af2eff1319f569a4c1f"
+    }
+  },
+  "observable_definitions": {
+    "raw": "CUDA-event ms for every rank and every timed iteration; rank-local trim30 sorted[5:35], then rank-MAX",
+    "T1_M": "one full-M FP32 AVG allreduce on plain PG",
+    "T2_M": "two M/2 AVG allreduces on two high-priority PGs and two AR streams, joined before return",
+    "R2_M": "T2_M - T1_M; a derived residual that includes message-shape/wire effects and is NOT a pure fixed-cost intercept",
+    "H_ar": "(rank_max(v2_bucket) - rank_max(global_w2_twin2)) / rank_max(v2_bucket); direct schedule-wall difference including fixed, wire-shape and host effects",
+    "f_bucket_f_wave": "model terms only; this probe does not separately identify them and must not report them as direct measurements"
+  },
+  "geometry_gate": {
+    "required_before_formal_timing": "tpi-runtime-multibucket-echo-v1 with status=PASS, measurement_status=MEASURED_RUNTIME_ENGINE, matching geometry SHA, exact bucket numels, partitioning record spans and exact per-bucket k for every requested ratio; current accepted echo is a CPU real-class-path replay with fresh engine attach explicitly NOT_RUN",
+    "reconstructed_geometry_allowed_only_for": "development numerical/startup smoke with explicit --allow-reconstructed-smoke; the preserved catalog-order artifact is INVALID even for per-bucket smoke geometry",
+    "total_k_only_validation_is_sufficient": false
+  },
+  "matrix": {
+    "smoke": "dp8 Qwen r20, all arms numerical-only before any performance run",
+    "formal": "dp32; Llama/Qwen/GPT \u00d7 ratios {0.20,0.50} \u00d7 two independent process-group runs",
+    "rows_per_model_ratio_run": 20,
+    "sequence_arms": [
+      "v2_bucket",
+      "v2_bucket_aa",
+      "v2_bucket_deferred_twin2",
+      "global_w1_plain",
+      "global_w1_twin",
+      "global_w2_twin1",
+      "global_w2_plain_twin",
+      "global_w2_twin2",
+      "global_w2_twin2_aa",
+      "coalesced_wave"
+    ],
+    "isolated_payloads": [
+      "bucket_min",
+      "bucket_median_lower",
+      "bucket_max",
+      "wave0",
+      "wave1"
+    ],
+    "isolated_arms": [
+      "full1_plain",
+      "dual2_twin2"
+    ]
+  },
+  "timing_protocol": {
+    "warmup": 10,
+    "timed_iters": 40,
+    "per_rank_trim": "sorted[5:35]",
+    "aggregate": "rank-MAX of rank-local trimmed means",
+    "order": "rotate all 20 arms by (cell_index + run_id) modulo arm count",
+    "input": "deterministic normal per model/ratio/rank, restored before each arm; numerical identity checks use rank+1 and expect (world+1)/2",
+    "backend_timer": false,
+    "barrier_per_timed_iteration": false,
+    "numerical_warmup": "every exact message shape is executed and checked before timing",
+    "raw_output": "all ranks \u00d7 all 40 iterations retained in harness_result.json"
+  },
+  "decision_rule": {
+    "same_run_aa": "max(abs(v2-v2_aa)/v2, abs(global_w2-global_w2_aa)/global_w2)",
+    "resolvable_cell": "both independent runs have H_ar > same_run_aa",
+    "resolvable_route": "PACK_AR_PROTOTYPE_ALLOWED for that cell only; still not a performance adoption",
+    "unresolved_route": "UNDECIDED_PACK_EXPOSURE_BOUND_REQUIRED; AR-only failure rejects the fixed-cost-only motivation but does NOT eliminate possible exposed-pack benefits",
+    "confirmation_rerank": false,
+    "run3_2_0988_percent_used_as_single_cell_gate": false
+  },
+  "resource_and_reporting": {
+    "nodes": "select only after nodes_monitor query, explicit resource locks and three quiet samples; dp32 uses four nodes and an IB-quiet window",
+    "production_code_modified": false,
+    "other_workspaces_modified": false,
+    "commit_or_merge": false,
+    "mandatory_negative_reporting": "all cells, both runs, A/A and unresolved outcomes retained",
+    "memory": "report max_memory_allocated by rank; no memory-adoption claim from this pure-AR probe"
+  },
+  "development_numeric_smoke": {
+    "status": "PASS_RETRY2",
+    "model": "qwen",
+    "ratio": 0.2,
+    "world": 8,
+    "numeric_rows": 20,
+    "global_mismatch_count": 0,
+    "timing_rows": 0,
+    "max_memory_allocated_gib_rank_max": 0.5852823257446289,
+    "result": "ar_numeric_dp8_qwen_r20_retry2/harness_result.json",
+    "failed_first_attempt": "ar_numeric_dp8_qwen_r20/ retained: isolated arm incorrectly checked the full buffer instead of its reduced view; harness fixed and CPU regression added before retry2",
+    "performance_claim": false
+  },
+  "cpu_selftests": {
+    "status": "PASS",
+    "checks_passed": 13,
+    "result": "multibucket_cpu_selftests.json",
+    "harness": "three models \u00d7 six ratios echo acceptance; catalog-order geometry (including development smoke), missing formal echo, total-preserving per-bucket k mismatch and record coverage gap all rejected; isolated numerical checks are restricted to their actual reduced view; representative sizes and trim30",
+    "judge": "synthetic resolvable and unresolved-not-killed cases pass; formal protocol drift rejected; fixtures were synthetic tests, not experimental evidence"
+  }
+}

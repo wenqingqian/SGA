@@ -56,3 +56,11 @@ direct-total loops. JSON includes raw samples, per-rank trimmed means, their
 rank maximum, additivity, utilization relative to dense communication,
 per-rank peak allocated memory, dense anchors and A/A deltas. Memory is
 allocator-visible residency, not total communicator or device memory.
+
+## TPI benchmark suite
+
+`benchmarks/tpi/` holds the self-contained `torch_pipelined_index`
+communication and optimizer microbenchmark suite (probes, judges, CPU
+selftests, multi-bucket AR tooling and launch templates). See
+[`tpi/README.md`](tpi/README.md) for layout, environment variables, fixtures
+and the unified CPU selftest command.

@@ -1,0 +1,139 @@
+{
+  "schema": "topk-ratio-extension-preregistration-v1",
+  "status": "COMPLETE_36_FORMAL_JOBS_VERIFIED",
+  "created_utc": "2026-12-01",
+  "scope": "Add retention ratios 1%, 60% and 70% to the existing contribution grid and aligned direct-total scale figures; retain every historical ratio and raw result unchanged.",
+  "ratio_interpretation": "retention ratio, matching both existing x axes; 0.01, 0.6 and 0.7 are not sparsity complements",
+  "new_ratios": [
+    0.01,
+    0.6,
+    0.7
+  ],
+  "all_ratios": [
+    0.01,
+    0.1,
+    0.2,
+    0.3,
+    0.4,
+    0.5,
+    0.6,
+    0.7
+  ],
+  "models": [
+    "llama",
+    "qwen",
+    "gpt"
+  ],
+  "scales": {
+    "dp8": 8,
+    "dp16": 16,
+    "dp32": 32
+  },
+  "frozen_source": {
+    "sga_root": "SGA",
+    "commit": "c3fb12e4acaedc94203a279326a0277885c11a75",
+    "launchers": [
+      "scripts/run_contribution_grid.sh",
+      "scripts/run_aligned_target.sh"
+    ],
+    "probes": [
+      "scripts/probe_contribution_grid.py",
+      "scripts/probe_aligned_target.py"
+    ],
+    "change_from_prior_campaigns": "Extend only the allowed ratio tuple and preregistration override; no algorithm, support, timing or trimming change."
+  },
+  "grid": {
+    "launcher": "scripts/run_contribution_grid.sh",
+    "probe": "scripts/probe_contribution_grid.py",
+    "new_jobs": 9,
+    "new_cells": 27,
+    "independent_jobs_per_cell": 1,
+    "warmup": 25,
+    "timed_iters": 120,
+    "trim": "remove lowest and highest 1/6, retain middle 80 samples",
+    "aggregate": "rank-MAX of rank-local trimmed total means; components reuse the critical rank and trim indices",
+    "arms": [
+      "a",
+      "b",
+      "c",
+      "d"
+    ],
+    "arm_order": "alternate a,b,c,d and d,c,b,a across ratios",
+    "raw_root": "data/contribution_grid_ratio_extension",
+    "merged_data": "data/contribution_grid/contribution_grid.data",
+    "merged_figure": "data/contribution_grid/contribution_grid_speedup.png",
+    "final_job_count": 18,
+    "final_cell_count": 72,
+    "final_bar_count": 288
+  },
+  "aligned_direct_total": {
+    "launcher": "scripts/run_aligned_target.sh",
+    "probe": "scripts/probe_aligned_target.py",
+    "new_jobs": 27,
+    "new_cell_runs": 81,
+    "new_cells": 27,
+    "independent_jobs_per_cell": 3,
+    "warmup": 25,
+    "timed_iters": 120,
+    "trim": "original aligned trim90, sorted[15:105]",
+    "aggregate": "rank-MAX per run, then arithmetic mean over three independent runs",
+    "speedup_formula": "dense_total_ms_mean / scheme_total_ms_mean",
+    "arm_order": "reverse the complete aligned arm block on even run_id",
+    "raw_pattern": "data/aligned_confirmation_<scale>_<model>_run<id>_r1_60_70",
+    "extension_summaries": "data/aligned_<scale>_ratio_extension_summary.json and .csv",
+    "merged_data": "reference/main_pic/tpi_direct_total_speedup_scales.data",
+    "merged_figure": "reference/main_pic/tpi_direct_total_speedup_scales.png",
+    "final_independent_jobs": 54,
+    "final_cell_runs": 216,
+    "final_cells": 72
+  },
+  "validity": {
+    "numeric_gates": "Existing small instrumented and lifecycle gates plus real-geometry gates for every new ratio before timing.",
+    "smoke": "DP8 numeric and development-timing smoke for both probes; DP32 Llama numeric-only memory/real-geometry gate for both probes before formal campaigns.",
+    "grid_checks": "a/b/c component identities and optimizer crosschecks remain enforced; d retains mixed total only.",
+    "aligned_checks": "Existing numeric, pending-completion and same-run A/A data remain mandatory; no A/A or resolvability threshold is relaxed.",
+    "result_identity": "Every formal result must match family, scale, model, run_id, ratios [0.01,0.6,0.7], warmup=25, iters=120 and MEASURED_CUDA_EVENTS before SKIP or merge.",
+    "old_data": "Historical raw directories and original standalone DP32 main_pic data/figure remain unchanged. Back up both composite figure/data pairs before replacing them with merged renderings."
+  },
+  "resources": {
+    "nodes": [
+      "<node>",
+      "<node>",
+      "<node>",
+      "<node>",
+      "<node>"
+    ],
+    "quiet": "Three GPU memory/utilization/process samples at 120-second intervals and resource locks before every job; multi-node jobs additionally require zero-delta IB checks.",
+    "parallelism": "At most one multi-node timing job fleet-wide; independent DP8 jobs may run concurrently on disjoint nodes and use only intra-node NVLink.",
+    "late_arrival": "Later tasks yield; do not terminate external processes."
+  },
+  "original_artifacts_sha256": {
+    "contribution_grid.data": "0931b7ba1d692c496c32eaa805779771ed751fec839f8ac32772cfbac4149ce1",
+    "contribution_grid_speedup.png": "300c6fea05edba2c2d7cfb04dc781b283e88c73cbc953ec00b787cd6160383a4",
+    "tpi_direct_total_speedup_scales.data": "73f8a892c130e73fc0823308705e46de538a6a638de958a0972c2813d978ffba",
+    "tpi_direct_total_speedup_scales.png": "5c0cf3a44414178f991d7f2bdac26c10cf83c7f7c8c39d3d2d53e5881ce98b7e",
+    "tpi_direct_total_speedup.data": "fb0aae9974fddab2a0105f9f35a06c577595b3260a0e1917703bfb3d46c593e8",
+    "tpi_direct_total_speedup.png": "39a1ef64e5035d1a70be5c94d0366d86cc177180aabe5757ec4d4b5dcc3048e9"
+  },
+  "completion": {
+    "utc": "2026-12-01T07:50:08.827896+00:00",
+    "new_formal_jobs": 36,
+    "new_formal_cell_runs": 108,
+    "grid_new_cells": 27,
+    "direct_new_cell_runs": 81,
+    "direct_new_cells": 27,
+    "final_grid_cells": 72,
+    "final_direct_cells": 72,
+    "direct_three_run_resolvable_cells": 27,
+    "historical_immutable_files_unchanged": 40,
+    "original_standalone_dp32_unchanged": true,
+    "verification": "ratio_extension_verification.json",
+    "render_verification": "ratio_extension_render_verification.json",
+    "results_document": "ratio_extension_results.md",
+    "grid_data_sha256": "792b6c5ce7f305d6a2110fb88e1da4ce3de2910d877636986ff36cff4922e257",
+    "grid_figure_sha256": "610614298caafddd5ccec7fba39295757b596fa83eb825c8b967ff3399e00ae5",
+    "direct_data_sha256": "77e59376e699b791a8cab859ae088a452baac37d73701940d318f744f34bf905",
+    "direct_figure_sha256": "1fbd449a005364db59926ed431bb5dc17aae0344213f7977516c557b2add08d4",
+    "validation_memory_addendum": "ratio_extension/validation_memory_addendum.json"
+  }
+}

@@ -1,0 +1,552 @@
+{
+  "schema": "tpi-aligned-target-preregistration-v1",
+  "date": "2026-11-10",
+  "status": "PILOT_PASS_DIRECT_TARGET_SUCCESS_FULL_CONFIRMATION_14_OF_15_STRICT_CELLS_LLAMA_R40_RUN3_NOT_RESOLVABLE",
+  "scope": "direct comparison against reference_figure: native single flat FP32 bucket, real abs_m support, synthetic FP32 payload, explicit communication and compact-optimizer window; no selection, training, convergence or production-adoption claim",
+  "motivation": "the preceding local-support SliceOpt passed numeric gates but its dp8 development optimizer penalty was 1.8521315044826938 ms versus only 0.7926782713996037 ms candidate overlap credit; aligned ranges retain global idx/values/dir-table and original 1024-block addressing instead of paying that local-kernel penalty",
+  "reference": {
+    "figure": {
+      "path": "../reference/figures/reference_figure.png",
+      "sha256": "0cb24c18a187209094ebe0138510d4d740960d70b39fca507d205065ee8d057b"
+    },
+    "comm_optimizer_data": {
+      "path": "../reference/data/e2env/optwindow.json",
+      "sha256": "ba03ce4fdc5015bf77fbc3ae775f7f02f24cf3e777a16967445c9ff28effea2f"
+    },
+    "communication_data": {
+      "path": "../reference/data/e2env/slices_matrix.json",
+      "sha256": "8a4202842d3daf0c89e9d8640ed16b2a8a1c5f7169ba8501ec387a476e2c40a5"
+    },
+    "target_comm_speedup_baseline_over_ours_range": [
+      1.180161,
+      1.256163
+    ],
+    "target_direct_total_speedup_range": [
+      1.125298,
+      1.200662
+    ],
+    "target_note": "panel c is baseline_ms/ours_ms despite its abbreviated axis label; bottom stacked bars are comm+opt while direct total is retained separately"
+  },
+  "matrix": {
+    "topology": "dp32 only for direct target comparison",
+    "models": [
+      "llama",
+      "qwen",
+      "gpt"
+    ],
+    "ratios": [
+      0.1,
+      0.2,
+      0.3,
+      0.4,
+      0.5
+    ],
+    "frozen_reference_slices": {
+      "llama": {
+        "0.1": 2,
+        "0.2": 2,
+        "0.3": 2,
+        "0.4": 2,
+        "0.5": 4
+      },
+      "qwen": {
+        "0.1": 2,
+        "0.2": 2,
+        "0.3": 2,
+        "0.4": 2,
+        "0.5": 2
+      },
+      "gpt": {
+        "0.1": 2,
+        "0.2": 2,
+        "0.3": 2,
+        "0.4": 4,
+        "0.5": 4
+      }
+    },
+    "slice_rule_origin": "frozen from the REFERENCE figure source before any aligned candidate timing; no confirmation reranking",
+    "pilot": "Qwen r20 s2, two independent process-group runs, only after the aligned dp8 development promotion gate",
+    "full_confirmation_after_pilot": "three independent dp32 runs for every model\u00d7ratio cell"
+  },
+  "arms": {
+    "baseline": "V0 writeback slice=1 communication + masked-clear AdamW",
+    "reference_ours": "V2 compact at the frozen reference slice + sequential full compact dir-table AdamW",
+    "reference_aa": "sequential V2 compact + full compact dir-table AdamW, repeated as same-cell A/A",
+    "candidate_sliced_serial": "identical V2 communication joined before optimizer, then global-table compact AdamW on the aligned dense ranges; isolates launch/range overhead from overlap",
+    "candidate_aa": "aligned ready-range global-table compact optimizer, repeated as same-cell A/A",
+    "candidate": "identical V2 pack/AR schedule; after all ARs are enqueued, each aligned dense range waits for every AR segment it can read and then runs the original global-table compact AdamW"
+  },
+  "candidate_contract": {
+    "communication_algorithm": "unchanged from the paired V2 arm",
+    "pack_clear": "unchanged",
+    "optimizer": "same production compact dir-table kernel, full sorted global idx/values and global dir_table; rec_start is the global aligned dense offset; no local support or local table",
+    "range_construction": "for selected AR bounds [lo_i,hi_i), optimizer cuts are 0, floor(idx[lo_i]/1024)*1024 for i>0, and N; empty/duplicated cuts are loud failures rather than silently changing semantics",
+    "readiness": "range 0 waits AR0; range i>0 waits AR(i-1) and ARi because its first block can contain the preceding selected segment's tail; all waits are main-stream event waits after every AR has been enqueued",
+    "coverage": "ranges are disjoint, contiguous and cover [0,N); every dense coordinate is updated exactly once and no consumer may read values outside its waited selected segments",
+    "completion": "the total stop event joins every AR, every optimizer update and side-stream pack; candidate and candidate-AA require completion_gate_pass=true and full AR-ready raw data",
+    "hot_path": "range construction, validation and dir_table preparation are outside timing; no item(), event.synchronize() or device synchronization drives consumption",
+    "overlap_accounting": "record per-slice AR-ready events and direct total; overlap_credit=comm+opt-total is descriptive and sequential additivity is not a candidate validity gate"
+  },
+  "timing_protocol": {
+    "warmup": 25,
+    "timed_iters": 120,
+    "per_rank_trim": "sorted[15:105]",
+    "aggregate": "rank-MAX of rank-local trimmed means",
+    "input": "same deterministic payload restoration and real support as the paired reference arm",
+    "support_and_dir_table_preparation": "outside timing, matching REFERENCE probe23",
+    "clip_and_engine_copies": "outside timing, matching REFERENCE probe23",
+    "backend_timer": false,
+    "raw_output": "all ranks \u00d7 all 120 iterations for comm, optimizer and direct total as applicable; candidate also retains per-slice AR-ready elapsed times and a completion-gate result for every iteration",
+    "arm_order": "baseline first; reverse the reference/reference_aa/serial/candidate/candidate_aa block between run_id 1 and 2; no confirmation-time arm selection",
+    "validity": "candidate overlap_credit_ms=comm_ms+opt_ms-total_ms is reported rather than requiring sequential additivity; candidate_serial and reference retain the additivity diagnostic"
+  },
+  "correctness_gate": {
+    "small_geometry": "N=8M, four AR slices, two-step candidate versus full sequential V2 compact optimizer end state",
+    "range_partition": "independently recompute every aligned cut and exact wait dependency from sorted global idx; CPU and GPU tests reject a missing predecessor wait",
+    "not_ready_canary": "all non-waited compact values are NaN; each range must bitwise match the full sequential optimizer over that range",
+    "real_geometry": "validate every requested ratio before timing; bitwise initial-state restoration and full m/v/param range comparisons, plus selected clear and unselected preservation",
+    "completion_negative_control": "real blocked-stream pending work must be rejected",
+    "failure": "any mismatch, hidden pending work, incomplete coverage or missing readiness rejects the candidate before performance judgment"
+  },
+  "development_promotion_gate": {
+    "topology": "dp8 Qwen r20 only; development CUDA events, never direct-target evidence",
+    "requirement": "numeric/raw/event gates PASS; candidate total < paired reference and improvement exceeds same-run total A/A; aligned-serial control is reported so a win cannot be attributed to unchanged communication",
+    "failure_action": "do not promote this implementation to dp32; retain the negative result and diagnose optimizer range overhead or insufficient overlap"
+  },
+  "development_numeric_smoke": {
+    "status": "PASS",
+    "model": "qwen",
+    "ratio": 0.2,
+    "world": 8,
+    "N": 596049920,
+    "k": 119360403,
+    "aligned_ranges": [
+      [
+        0,
+        279419904
+      ],
+      [
+        279419904,
+        596049920
+      ]
+    ],
+    "wait_dependencies": [
+      [
+        0
+      ],
+      [
+        0,
+        1
+      ]
+    ],
+    "small_two_step_mismatch": 0,
+    "not_ready_canary_mismatch": 0,
+    "initial_restore_bitwise_mismatch": 0,
+    "real_state_mismatch": 0,
+    "grad_mismatch": 0,
+    "completion_negative_control": "PASS_REJECTED",
+    "timing_rows": 0,
+    "max_memory_allocated_gib_rank_max": 17.215017318725586,
+    "result": "aligned_numeric_dp8_qwen_r20/harness_result.json",
+    "result_sha256": "a9826b905939dbf17a3920331e1f69cf50bba9529dff69ff264e8428feda51bc",
+    "quiet_log": "resource/aligned_dp8_qwen_numeric_42_quiet.log",
+    "performance_claim": false
+  },
+  "development_timing_smoke": {
+    "status": "PASS_RAW_AUDIT_PROMOTION_PASS_RUN1",
+    "model": "qwen",
+    "ratio": 0.2,
+    "world": 8,
+    "measurement_status": "DEVELOPMENT_CUDA_EVENTS_NOT_DIRECT_TARGET",
+    "result": "aligned_devperf_dp8_qwen_r20/harness_result.json",
+    "result_sha256": "8bbd155b1ef20296685277726e98577c062f43ba34157bcf4be42525d2be23d7",
+    "independent_audit": "aligned_devperf_dp8_qwen_r20/development_audit.json",
+    "audit_sha256": "c45442c94a96eadc5274a46bbc12d4fd787eb088d560cd680f843d151e103d76",
+    "raw_rows": 9,
+    "raw_recompute": "PASS",
+    "completion_gate_pass": true,
+    "reference_total_ms": 17.423121176825628,
+    "aligned_serial_total_ms": 17.43094908396403,
+    "candidate_total_ms": 16.684851180182562,
+    "candidate_total_improvement_over_reference": 0.0423730047647854,
+    "same_run_total_aa": 0.0005557659446257525,
+    "candidate_baseline_total_speedup_development_only": 1.2094361733286119,
+    "candidate_reference_comm_ratio": 0.9995592485484468,
+    "aligned_serial_optimizer_penalty_ms": 0.027227147420246567,
+    "candidate_overlap_credit_ms": 0.7792982154422337,
+    "max_memory_allocated_gib_rank_max": 17.215017795562744,
+    "decision": "PROMOTE_TO_DP32_WHEN_FOUR_NODES_AND_IB_QUIET_ARE_AVAILABLE; dp8 milliseconds are not direct-target evidence",
+    "quiet_log": "resource/aligned_dp8_qwen_devperf_42_quiet.log",
+    "resource_release": "PASS: lock absent, no aligned probe/torchrun, eight GPUs 4 MiB/0% util"
+  },
+  "development_replication": {
+    "status": "PASS_RAW_AUDIT_PROMOTION_PASS_RUN2",
+    "model": "qwen",
+    "ratio": 0.2,
+    "world": 8,
+    "run_id": 2,
+    "node": "<node>",
+    "arm_order": "reversed candidate/reference block",
+    "purpose": "independent-host development replication with reversed arm order; never a dp32 substitute",
+    "result": "aligned_devperf_dp8_qwen_r20_run2/harness_result.json",
+    "result_sha256": "be5ad8636b9e49018bab39fcc068bbfe8995ed8cd2a140fffb07724c11b6c9c1",
+    "independent_audit": "aligned_devperf_dp8_qwen_r20_run2/development_audit.json",
+    "audit_sha256": "ce415e502d4435cb48ac0c88b6824a85d9345e6d9ca6448067ce06f74f49a6fd",
+    "reference_total_ms": 17.396360524495442,
+    "aligned_serial_total_ms": 17.414223586188424,
+    "candidate_total_ms": 16.673405159844293,
+    "candidate_total_improvement_over_reference": 0.041557851346732615,
+    "same_run_total_aa": 0.0006350692194932821,
+    "candidate_baseline_total_speedup_development_only": 1.2109283495586618,
+    "candidate_reference_comm_ratio": 1.00136711511475,
+    "aligned_serial_optimizer_penalty_ms": 0.025668260786268604,
+    "candidate_overlap_credit_ms": 0.782472610473631,
+    "max_memory_allocated_gib_rank_max": 17.215017795562744,
+    "quiet_log": "resource/aligned_dp8_qwen_devperf_8_run2_quiet.log",
+    "resource_release": "PASS: lock absent, no aligned probe/torchrun, eight GPUs 4 MiB/0% util"
+  },
+  "direct_target_pilot": {
+    "status": "PILOT_PASS_DIRECT_TARGET_SUCCESS",
+    "required_world": 32,
+    "execution_date": "2026-11-11",
+    "authorized_idle_nodes": [
+      "local/<node>",
+      "<node>",
+      "<node>",
+      "<node>"
+    ],
+    "resource_locks": "all four reacquired after the infrastructure-only twin-PG readiness gate",
+    "peer_hostname_mapping": "PASS on every leg for all four hostnames",
+    "quiet_protocol": "three GPU samples at 120-second intervals plus zero-delta arbitrary-precision IB port data counters on every node; repeated before every formal run",
+    "infrastructure_failure": {
+      "result": "aligned_infrafail_dp32_qwen_r20_run1_bridge/infrastructure_failure.json",
+      "status": "NO_MEASUREMENT_NOT_A_CANDIDATE_RUN",
+      "cause": "NCCL bootstrap attempted an unreachable container bridge <node>; fixed by NCCL_SOCKET_IFNAME=enp226s0 on every leg",
+      "candidate_code_changed": false
+    },
+    "twin_pg_readiness": {
+      "status": "PASS",
+      "result": "twin_pg_readiness_enp226s0_v2",
+      "script": "../scripts/probe_twin_readiness.py",
+      "script_sha256": "3bb5b9ec565dfdc5ed61b232108fbcfa91a50c08e4fdc6fcf81f91c6513869e4",
+      "launcher": "../scripts/run_twin_readiness.sh",
+      "launcher_sha256": "257c15784fb22f77141e931e509776f8b3f19b26bd49dfc1759e3caa98030502",
+      "world": 32,
+      "twins": 2,
+      "all_leg_rc": 0,
+      "performance_measurement": false
+    },
+    "run1_quiet_logs": [
+      "resource/dp32_aligned_run1_netfix_52_quiet.log",
+      "resource/dp32_aligned_run1_netfix_8_quiet.log",
+      "resource/dp32_aligned_run1_netfix_42_quiet.log",
+      "resource/dp32_aligned_run1_netfix_73_quiet.log"
+    ],
+    "candidate_performance_runs": 2,
+    "direct_target_success": true,
+    "direct_target_success_scope": "Qwen r20 two-run dp32 pilot only; full model\u00d7ratio confirmation is separate",
+    "run1_result": "aligned_perf_dp32_qwen_r20_run1/harness_result.json",
+    "run1_result_sha256": "5457fcb88d8217f72cae3eb8a82018b3515d1a78232e790466c681ac9deb5ad3",
+    "run1_audit": {
+      "status": "PASS_RAW_AUDIT_SINGLE_RUN_RESOLVABLE_TARGET_EXCEEDED",
+      "result": "aligned_perf_dp32_qwen_r20_run1/formal_audit.json",
+      "result_sha256": "ae624874e9f101e857e53c99a6ced6fd1cc3d0bc4392a38558233b6bd06f44f3",
+      "script": "../scripts/audit_aligned_formal.py",
+      "script_sha256": "c37f3f7c131ee5b5b3240fe771c0bdeafd42cd87f25d224e95f7d325a70b2794",
+      "reference_total_ms": 19.149266539679633,
+      "candidate_total_ms": 18.732453028361004,
+      "candidate_total_improvement_over_reference": 0.021766552283083048,
+      "same_run_total_aa": 0.0010647341857253868,
+      "candidate_baseline_total_speedup": 1.169786082834885,
+      "target_margin": 0.028703082834884874,
+      "candidate_reference_comm_ratio": 1.0011192466921897,
+      "communication_only_win": false,
+      "max_memory_allocated_gib_rank_max": 17.215017795562744,
+      "resource_release": "PASS: all leg rc=0, no probe/torchrun, eight GPUs 0-4 MiB/0% util on every node"
+    },
+    "run2_result": "aligned_perf_dp32_qwen_r20_run2/harness_result.json",
+    "run2_result_sha256": "0cd5dd0fcf6aeda15e15ce0918bf8541e081a4d697d1112c60f0de96913f8531",
+    "run2_audit": {
+      "status": "PASS_RAW_AUDIT_SINGLE_RUN_RESOLVABLE_TARGET_EXCEEDED",
+      "result": "aligned_perf_dp32_qwen_r20_run2/formal_audit.json",
+      "result_sha256": "cd35e128079c04a02d53bdd8b6b6091a144e35d7d65fd63c65e3660c45d35db4",
+      "reference_total_ms": 19.128319931030273,
+      "candidate_total_ms": 18.706352297465006,
+      "candidate_total_improvement_over_reference": 0.02205983772159434,
+      "same_run_total_aa": 0.0009719247413270293,
+      "candidate_baseline_total_speedup": 1.1702249201183224,
+      "target_margin": 0.029141920118322284,
+      "candidate_reference_comm_ratio": 0.9982536929896357,
+      "communication_only_win_single_run": true,
+      "max_memory_allocated_gib_rank_max": 17.215017795562744
+    },
+    "run2_quiet_logs": [
+      "resource/dp32_aligned_run2_52_quiet.log",
+      "resource/dp32_aligned_run2_8_quiet.log",
+      "resource/dp32_aligned_run2_42_quiet.log",
+      "resource/dp32_aligned_run2_73_quiet.log"
+    ],
+    "pilot_verdict": {
+      "status": "PILOT_PASS_DIRECT_TARGET_SUCCESS",
+      "result": "aligned_pilot_verdict.json",
+      "result_sha256": "9b377c77a298c299091218580280b0a761f83788f9a43186341ec191b00be90d",
+      "min_candidate_total_improvement": 0.021766552283083048,
+      "min_improvement_margin_over_same_run_aa": 0.02070181809735766,
+      "min_candidate_baseline_direct_total_speedup": 1.169786082834885,
+      "communication_only_claim": false,
+      "claim_boundary": "Qwen r20 direct-total only; unchanged communication schedule, no training/convergence/production claim"
+    }
+  },
+  "full_confirmation": {
+    "status": "CONFIRMATION_FAIL_NOT_RESOLVABLE_14_OF_15_STRICT_CELLS_45_OF_45_REFERENCE_TARGETS_EXCEEDED",
+    "dp32_score_lifecycle_numeric_gate": {
+      "status": "PASS_ALL_FIVE_RATIOS_NUMERIC_ONLY",
+      "result": "aligned_numeric_dp32_llama_allratios/harness_result.json",
+      "result_sha256": "588f8d12104ebace1fbe1cee1874e4a4546d9cc91b3f003de58e5543e293ece6",
+      "model": "llama",
+      "world": 32,
+      "ratios": [
+        0.1,
+        0.2,
+        0.3,
+        0.4,
+        0.5
+      ],
+      "small_two_step_canary_completion_gates": "PASS",
+      "real_geometry_gates": "PASS at every ratio including r40 and four-slice r50; all gradient, initial-restore and m/v/param mismatches are zero",
+      "post_ratio_allocated_gib": [
+        18.426788,
+        18.426788,
+        18.426788,
+        18.426788,
+        18.426788
+      ],
+      "post_ratio_reserved_gib": [
+        18.457031,
+        18.457031,
+        18.457031,
+        18.457031,
+        18.457031
+      ],
+      "max_memory_allocated_gib_rank_max": 32.621100425720215,
+      "measurement_status": "NOT_MEASURED_NUMERIC_ONLY",
+      "timing_rows": 0,
+      "quiet_logs": [
+        "resource/aligned_dp32_llama_allratios_numeric_52_quiet.log",
+        "resource/aligned_dp32_llama_allratios_numeric_8_quiet.log",
+        "resource/aligned_dp32_llama_allratios_numeric_42_quiet.log",
+        "resource/aligned_dp32_llama_allratios_numeric_73_quiet.log"
+      ],
+      "resource_release": "PASS: all four locks absent and no local GPU compute processes",
+      "required_before_dp32_performance_restart": true,
+      "reason": "the dp8 all-ratio gate passed but dp32 r40 OOMed with additional communicator residency; the early native-score release passed at the actual target world size"
+    },
+    "memory_lifecycle_numeric_gate": {
+      "status": "PASS_ALL_FIVE_RATIOS_NUMERIC_ONLY",
+      "result": "aligned_numeric_dp8_llama_allratios/harness_result.json",
+      "result_sha256": "48b5df23023aec03d5737b587287e1242dd05682fb4950b4cbd0621126aca021",
+      "model": "llama",
+      "world": 8,
+      "ratios": [
+        0.1,
+        0.2,
+        0.3,
+        0.4,
+        0.5
+      ],
+      "small_two_step_canary_completion_gates": "PASS",
+      "real_geometry_gates": "PASS at every ratio; all gradient, initial-restore and m/v/param mismatches are zero",
+      "post_ratio_allocated_gib": [
+        18.426788,
+        18.426788,
+        18.426788,
+        18.426788,
+        18.426788
+      ],
+      "post_ratio_reserved_gib": [
+        18.457031,
+        18.457031,
+        18.457031,
+        18.457031,
+        18.457031
+      ],
+      "max_memory_allocated_gib_rank_max": 37.227797508239746,
+      "measurement_status": "NOT_MEASURED_NUMERIC_ONLY",
+      "timing_rows": 0,
+      "quiet_log": "resource/aligned_dp8_llama_allratios_numeric_52_quiet.log",
+      "resource_release": "PASS: lock absent, no owned probe/torchrun/holder, no GPU compute processes"
+    },
+    "infrastructure_failures": [
+      {
+        "result": "aligned_confirmation_infrafail_dp32_llama_run1_oom/infrastructure_failure.json",
+        "status": "CUDA_OOM_NO_RESULT_PARTIAL_ROWS_NOT_CONFIRMATION",
+        "memory_lifecycle_fix": "clear previous-ratio V0/V2 cached payloads after timing; existing warmup rebuilds them before measured iterations; candidate algorithm unchanged",
+        "numeric_gate": "aligned_numeric_dp8_llama_allratios/harness_result.json"
+      },
+      {
+        "result": "aligned_confirmation_infrafail_dp32_llama_run1_r40_oom/infrastructure_failure.json",
+        "status": "CUDA_OOM_R40_NO_RESULT_PARTIAL_ROWS_NOT_CONFIRMATION",
+        "completed_ratio_blocks_before_failure": [
+          0.1,
+          0.2,
+          0.3
+        ],
+        "memory_lifecycle_fix": "release the independent cached native FP32 score immediately after support construction, before validation and timing; support/candidate/measured iterations unchanged",
+        "numeric_gate": "aligned_numeric_dp32_llama_allratios/harness_result.json"
+      }
+    ],
+    "jobs": 9,
+    "cells": 15,
+    "cell_runs": 45,
+    "models": [
+      "llama",
+      "qwen",
+      "gpt"
+    ],
+    "ratios": [
+      0.1,
+      0.2,
+      0.3,
+      0.4,
+      0.5
+    ],
+    "run_ids": [
+      1,
+      2,
+      3
+    ],
+    "run_id_2_arm_order": "reversed reference/candidate block",
+    "output_pattern": "aligned_confirmation_dp32_<model>_run<run_id>/harness_result.json",
+    "quiet_protocol": "repeat the four-node three-sample GPU and zero-delta IB window before every one of the nine jobs; release locks after every job",
+    "campaign_launcher": "../scripts/run_aligned_confirmation.sh",
+    "campaign_launcher_sha256": "356d406a01b92f7b308b940f08a883913e5c4acf406852699f9de397ec9e7661",
+    "judge": "../scripts/judge_aligned_confirmation.py",
+    "judge_sha256": "44531152a2ff18fefe3836e2788b9151e3654520de807355e76db205f5a05a1e",
+    "judge_selftest_script": "../scripts/selftest_judge_aligned_confirmation.py",
+    "judge_selftest_script_sha256": "dbcb92c90f32ff9ef1409776e72247cc95a04877629d9b4a302310ff3793d1db",
+    "judge_selftest_result": "aligned_confirmation_judge_cpu_selftests.json",
+    "judge_selftest_result_sha256": "3ca3ecad2ac58872432d95f697ddf924a8dc9f04c1ba63df51e064dc4b14e687",
+    "judge_selftests_passed": 6,
+    "success_rule": "for each of 15 cells, all three runs must be resolvable beyond same-run A/A and strictly exceed the frozen REFERENCE direct-total target; no median substitution or confirmation rerank",
+    "pilot_rows_reused_as_confirmation": false,
+    "status_verdict": "aligned_confirmation_verdict.json",
+    "final_verdict": {
+      "status": "CONFIRMATION_FAIL_NOT_RESOLVABLE",
+      "result": "aligned_confirmation_verdict.json",
+      "result_sha256": "10116d1eb32e1820e82e3760fad07a613d2de72b2c17247887eb1fa620325cc9",
+      "errors": [],
+      "complete_jobs": 9,
+      "cell_runs": 45,
+      "target_exceeded_runs": 45,
+      "resolvable_runs": 44,
+      "strict_successful_cells": 14,
+      "total_cells": 15,
+      "full_direct_target_success": false,
+      "all_frozen_reference_direct_total_targets_exceeded": true,
+      "minimum_target_margin": {
+        "model": "qwen",
+        "ratio": 0.1,
+        "run_id": 3,
+        "speedup": 1.132248898867319,
+        "target": 1.125298,
+        "margin": 0.006950898867319033
+      },
+      "unresolved_cell": {
+        "model": "llama",
+        "ratio": 0.4,
+        "status": "CONFIRMATION_FAIL_NOT_RESOLVABLE",
+        "target_exceeded_all_runs": true,
+        "resolvable_all_runs": false,
+        "run1": {
+          "improvement": 0.02706001915685077,
+          "same_run_aa": 0.0004393363364621412,
+          "speedup": 1.22108299979895,
+          "target_margin": 0.0373019997989501
+        },
+        "run2": {
+          "improvement": 0.029799315399926272,
+          "same_run_aa": 0.0029338326718548625,
+          "speedup": 1.219872253303329,
+          "target_margin": 0.036091253303329074
+        },
+        "run3": {
+          "improvement": 0.008650678580372963,
+          "same_run_aa": 0.01847411843734566,
+          "speedup": 1.1975652862938748,
+          "target_margin": 0.013784286293874848,
+          "reason": "candidate/candidate-AA direct-total relative difference dominates same-run A/A; improvement does not exceed it"
+        },
+        "no_run_deletion_or_substitution": true
+      },
+      "complete_45run_report": "aligned_confirmation_45run.csv",
+      "complete_45run_report_sha256": "9986a239f087e0a6f28cc49b9ff7e1c5344d630c6717a5e4a70e087549e814c0",
+      "report_script": "../scripts/summarize_aligned_confirmation.py",
+      "report_script_sha256": "fb496148b1f6418c141aa200007bc0abb66f98f467bc4c712e41120c33efeb4d",
+      "resource_release": "PASS: all four locks absent and local/.8/.42/.73 GPU compute-process queries empty"
+    }
+  },
+  "decision_rule": {
+    "same_run_aa": "max(abs(candidate-candidate_aa)/candidate, abs(reference-reference_aa)/reference) for directly measured total",
+    "pilot_resolvable": "candidate total improvement over paired sequential V2 exceeds same-run A/A in both independent runs",
+    "pilot_failure": "stop aligned ready-range consumer route if the total improvement is not resolvable; do not reclassify unchanged communication as a win",
+    "direct_target_success": "same-run candidate beats sequential V2 total beyond A/A and candidate/baseline direct-total speedup exceeds the frozen REFERENCE target for that cell; communication-only superiority requires a separate comm-time win and is not implied",
+    "confirmation_rerank": false,
+    "multi_bucket_ar_result_is_direct_target_evidence": false
+  },
+  "implementation_assets": {
+    "alignedopt": {
+      "path": "../scripts/alignedopt.py",
+      "sha256": "ac48a8dcab82a89eb9f876418961aa63d1f2d46dea860d6a080bc94c27696884"
+    },
+    "harness": {
+      "path": "../scripts/probe_aligned_target.py",
+      "sha256": "c1776fa471e1db2d6efe5693c66ebe2049ded03348895ad01741d2820b3fb67b"
+    },
+    "launcher": {
+      "path": "../scripts/run_aligned_target.sh",
+      "sha256": "9e9be428486daf954cde1c8010d756c5555f0d8f5c5f89412615ee674099ea38"
+    },
+    "cpu_selftest_script": {
+      "path": "../scripts/selftest_aligned_target.py",
+      "sha256": "bd8d3470422cc69d11e0c6e3353d2df97e734ea1a3f25f81e4f3cb9e4dd2840d"
+    },
+    "cpu_selftest_result": {
+      "path": "aligned_target_cpu_selftests.json",
+      "sha256": "73575c3a075a122358fcbbf280e0560c10cdb66cd6bc7e4b04dbb4605c8b3461",
+      "checks_passed": 8
+    },
+    "base_judge": {
+      "path": "../scripts/judge_direct_target.py",
+      "sha256": "d9fb7015aec01431cc1641b870febbfc313356b73d1b7b55bfa67396976d9c0d"
+    },
+    "judge": {
+      "path": "../scripts/judge_aligned_target.py",
+      "sha256": "ca15ddcab326690be025cb5953c79f5a884a6e5d538a35ae9ffd919374d43a2d"
+    },
+    "judge_selftest_script": {
+      "path": "../scripts/selftest_judge_aligned_target.py",
+      "sha256": "4bba2e52362587c4f259c160ee453fe3541e7d00aae19f0f2a7a8a7822a63e46"
+    },
+    "judge_selftest_result": {
+      "path": "aligned_target_judge_cpu_selftests.json",
+      "sha256": "24fe8a94af9453c395ebbfb949b169b3c7ee610539b8cab065313fb770b033b1",
+      "checks_passed": 21
+    },
+    "confirmation_judge": {
+      "path": "../scripts/judge_aligned_confirmation.py",
+      "sha256": "44531152a2ff18fefe3836e2788b9151e3654520de807355e76db205f5a05a1e"
+    },
+    "confirmation_campaign_launcher": {
+      "path": "../scripts/run_aligned_confirmation.sh",
+      "sha256": "356d406a01b92f7b308b940f08a883913e5c4acf406852699f9de397ec9e7661"
+    }
+  },
+  "resource_and_reporting": {
+    "nodes": "four explicitly available A100 nodes, resource locks, three sustained quiet samples at >=120s intervals and an IB-quiet window",
+    "memory": "report max_memory_allocated by rank and persistent PG/buffer additions",
+    "production_code_modified": false,
+    "other_workspaces_modified": false,
+    "commit_or_merge": false,
+    "evidence_boundary": "comm+optimizer microbenchmark only; no complete engine step, optimizer-quality, training accuracy or convergence claim"
+  }
+}

@@ -1,0 +1,218 @@
+{
+  "schema": "tpi-direct-target-preregistration-v1",
+  "date": "2026-11-10",
+  "status": "DP8_NUMERIC_PASS_DEVELOPMENT_TIMING_CANDIDATE_SLOWER_DP32_NOT_RUN",
+  "scope": "direct comparison against reference_figure: native single flat FP32 bucket, real abs_m support, synthetic FP32 payload, explicit communication and compact-optimizer window; no selection, training, convergence or production-adoption claim",
+  "reference": {
+    "figure": {
+      "path": "../reference/figures/reference_figure.png",
+      "sha256": "0cb24c18a187209094ebe0138510d4d740960d70b39fca507d205065ee8d057b"
+    },
+    "comm_optimizer_data": {
+      "path": "../reference/data/e2env/optwindow.json",
+      "sha256": "ba03ce4fdc5015bf77fbc3ae775f7f02f24cf3e777a16967445c9ff28effea2f"
+    },
+    "communication_data": {
+      "path": "../reference/data/e2env/slices_matrix.json",
+      "sha256": "8a4202842d3daf0c89e9d8640ed16b2a8a1c5f7169ba8501ec387a476e2c40a5"
+    },
+    "target_comm_speedup_baseline_over_ours_range": [
+      1.180161,
+      1.256163
+    ],
+    "target_direct_total_speedup_range": [
+      1.125298,
+      1.200662
+    ],
+    "target_note": "panel c is baseline_ms/ours_ms despite its abbreviated axis label; bottom stacked bars are comm+opt while direct total is retained separately"
+  },
+  "matrix": {
+    "topology": "dp32 only for direct target comparison",
+    "models": [
+      "llama",
+      "qwen",
+      "gpt"
+    ],
+    "ratios": [
+      0.1,
+      0.2,
+      0.3,
+      0.4,
+      0.5
+    ],
+    "frozen_reference_slices": {
+      "llama": {
+        "0.1": 2,
+        "0.2": 2,
+        "0.3": 2,
+        "0.4": 2,
+        "0.5": 4
+      },
+      "qwen": {
+        "0.1": 2,
+        "0.2": 2,
+        "0.3": 2,
+        "0.4": 2,
+        "0.5": 2
+      },
+      "gpt": {
+        "0.1": 2,
+        "0.2": 2,
+        "0.3": 2,
+        "0.4": 4,
+        "0.5": 4
+      }
+    },
+    "slice_rule_origin": "frozen from the REFERENCE figure source before any TPI candidate timing; no confirmation reranking",
+    "pilot": "Qwen r20 s2, two independent process-group runs",
+    "full_confirmation_after_pilot": "three independent dp32 runs for every model\u00d7ratio cell"
+  },
+  "arms": {
+    "baseline": "V0 writeback slice=1 communication + masked-clear AdamW",
+    "reference_ours": "V2 compact at the frozen reference slice + sequential full compact dir-table AdamW",
+    "reference_aa": "sequential V2 compact + full compact dir-table AdamW, repeated as same-cell A/A",
+    "candidate_sliced_serial": "identical V2 communication joined before optimizer, then the same local-slice compact AdamW calls as the candidate; separates slicing overhead from overlap",
+    "candidate_aa": "ready-slice compact optimizer, repeated as same-cell A/A",
+    "candidate": "identical V2 pack/AR schedule and compact dir-table arithmetic; after each slice AR becomes ready, consume only that dense coordinate range while later slice ARs remain in flight"
+  },
+  "candidate_contract": {
+    "communication_algorithm": "unchanged from the paired V2 arm",
+    "pack_clear": "unchanged; no G2/no-clear semantics in this candidate",
+    "optimizer": "same production compact dir-table kernel and per-coordinate AdamW arithmetic, applied exactly once to disjoint dense ranges",
+    "readiness": "main/consumer stream waits each slice's AR event before any kernel that can read that slice's values",
+    "completion": "the total interval ends only after every AR and every optimizer update is joined; no pending work may cross the stop event",
+    "overlap_accounting": "record per-slice AR-ready events and final optimizer event; communication completion is max(start-to-AR-event), total is start-to-final-join; overlapping optimizer time is not added again",
+    "unsupported_if": "slice values are not represented by the full sorted idx/values contract, dense ranges are not disjoint and complete, or a consumer can read a not-ready value"
+  },
+  "timing_protocol": {
+    "warmup": 25,
+    "timed_iters": 120,
+    "per_rank_trim": "sorted[15:105]",
+    "aggregate": "rank-MAX of rank-local trimmed means",
+    "input": "same deterministic payload restoration and real support as the paired reference arm",
+    "support_and_dir_table_preparation": "outside timing, matching REFERENCE probe23",
+    "clip_and_engine_copies": "outside timing, matching REFERENCE probe23",
+    "backend_timer": false,
+    "raw_output": "all ranks \u00d7 all 120 iterations for comm, optimizer and direct total as applicable; candidate also retains per-slice AR-ready elapsed times and a completion-gate result for every iteration",
+    "arm_order": "baseline first; reverse the reference/reference_aa/serial/candidate/candidate_aa block between run_id 1 and 2; no confirmation-time arm selection",
+    "validity": "candidate overlap_credit_ms=comm_ms+opt_ms-total_ms is reported rather than requiring sequential additivity; candidate_serial and reference retain the additivity diagnostic"
+  },
+  "correctness_gate": {
+    "small_geometry": "N=8M; candidate versus sequential V2 compact optimizer end state",
+    "required_bitwise_or_ulp_contract": "same V2 values and selected-clear state; per-coordinate param/m/v must match the sequential compact kernel exactly for the same binary, with any compiler-level ulp discrepancy disclosed rather than hidden",
+    "range_partition": "for equal-k selected bounds bnds=[lo_i,hi_i), local dense ranges are [0,idx[lo_1]) for slice 0, [idx[lo_i],idx[lo_{i+1}]) for interior slices, and [idx[lo_last],N) for the last; they exactly partition [0,N), include every unselected gap/prefix/suffix, and update every coordinate exactly once; the narrower min/max-selected spans are forbidden",
+    "local_support": "BucketSupport over each dense mask view with local idx=global idx[lo:hi]-dense_lo; independently compact the mask view and require exact local-index identity before timing; build every local dir_table outside timing",
+    "not_ready_canary": "fill not-ready values with NaN/sentinel and prove ready-range optimizer calls do not read or consume them",
+    "real_geometry": "validate every requested ratio before timing; no r10-only correctness substitution",
+    "failure": "any mismatch, hidden pending work or incomplete range coverage rejects the candidate before performance judgment"
+  },
+  "development_numeric_smoke": {
+    "status": "PASS_RETRY3",
+    "model": "qwen",
+    "ratio": 0.2,
+    "world": 8,
+    "N": 596049920,
+    "k": 119360403,
+    "dense_ranges": [
+      [
+        0,
+        279420173
+      ],
+      [
+        279420173,
+        596049920
+      ]
+    ],
+    "small_two_step_mismatch": 0,
+    "real_state_mismatch": 0,
+    "initial_restore_bitwise_mismatch": 0,
+    "grad_mismatch": 0,
+    "timing_rows": 0,
+    "max_memory_allocated_gib_rank_max": 17.661837100982666,
+    "result": "direct_numeric_dp8_qwen_r20_retry3/harness_result.json",
+    "result_sha256": "76659dfe82b4b55f30f8aecf3106d4761e660893345ddb15ef8d91e62b0bb5c2",
+    "failed_first_attempt": "direct_numeric_dp8_qwen_r20/ retained: pending-work negative control used an unrecorded gate and therefore did not construct pending work",
+    "failed_second_attempt": "direct_numeric_dp8_qwen_r20_retry2/ retained: local state restoration used a single model-scale FP32 arange rather than the reference global 4M chunks; retry3 added an exact bitwise restoration gate before the optimizer comparison",
+    "performance_claim": false
+  },
+  "development_timing_smoke": {
+    "status": "PASS_RAW_AUDIT_CANDIDATE_SLOWER_DO_NOT_PROMOTE",
+    "world": 8,
+    "model": "qwen",
+    "ratio": 0.2,
+    "scope": "development-only execution of timing/raw/event paths; smoke=true and measurement_status=DEVELOPMENT_CUDA_EVENTS_NOT_DIRECT_TARGET; judge rejects it as direct-target evidence",
+    "result": "direct_devperf_dp8_qwen_r20/harness_result.json",
+    "result_sha256": "9841b28db1770bf4abd5214e83f73b5d6a0fd656b7501b4598fe7ee5fc410f7b",
+    "independent_audit": "direct_devperf_dp8_qwen_r20/development_audit.json",
+    "raw_rows": 9,
+    "timed_iterations_per_rank": 120,
+    "completion_gate_pass": true,
+    "candidate_ar_ready_shape": [
+      8,
+      120,
+      2
+    ],
+    "reference_total_ms": 17.423439661661785,
+    "candidate_total_ms": 18.487489467196994,
+    "candidate_total_improvement_over_reference": -0.06107001982372772,
+    "same_run_total_aa": 0.00014646428304918217,
+    "candidate_sliced_serial_total_ms": 19.241938485039604,
+    "sliced_serial_optimizer_penalty_ms": 1.8521315044826938,
+    "candidate_overlap_credit_ms": 0.7926782713996037,
+    "decision": "do not promote this SliceOpt implementation to the dp32 pilot; the measured slicing penalty exceeds the recovered overlap; this is not a formal dp32 pilot outcome",
+    "max_memory_allocated_gib_rank_max": 17.661837577819824,
+    "performance_claim": false
+  },
+  "decision_rule": {
+    "same_run_aa": "max(abs(candidate-candidate_aa)/candidate, abs(reference-reference_aa)/reference) for directly measured total",
+    "pilot_resolvable": "candidate total improvement over paired sequential V2 exceeds same-run A/A in both independent runs",
+    "pilot_failure": "stop ready-slice consumer route if the total improvement is not resolvable; do not reclassify unchanged communication as a win",
+    "direct_target_success": "same-run candidate beats sequential V2 total beyond A/A and candidate/baseline direct-total speedup exceeds the frozen REFERENCE target for that cell; communication-only superiority requires a separate comm-time win and is not implied",
+    "confirmation_rerank": false,
+    "multi_bucket_ar_result_is_direct_target_evidence": false
+  },
+  "implementation_assets": {
+    "sliceopt": {
+      "path": "../scripts/sliceopt.py",
+      "sha256": "dd5677aeb9c5b2e8bcfb91c0b4a7bb198feb21d7edc5cb91966de23e0d918b37"
+    },
+    "harness": {
+      "path": "../scripts/probe_direct_target.py",
+      "sha256": "6e23701b6a513b4dd71dc9f28c04cfd6937a46c0a50cf53c925fa666a2e02d43"
+    },
+    "launcher": {
+      "path": "../scripts/run_direct_target.sh",
+      "sha256": "9f99db94669764545ee9f9fa5df5959f3a3e353d4fbaec4b258c2e9808821ca9"
+    },
+    "cpu_selftest_script": {
+      "path": "../scripts/selftest_direct_target.py",
+      "sha256": "23009cc8d02b6a6aee73e32329215ac7e3569efb3ab660ccf23529c37f717d71"
+    },
+    "cpu_selftest_result": {
+      "path": "direct_target_cpu_selftests.json",
+      "sha256": "34ee5acfbf32510229260e0eda58b52e6a827be751019505ccffc14cf3390647",
+      "checks_passed": 12
+    },
+    "judge": {
+      "path": "../scripts/judge_direct_target.py",
+      "sha256": "d9fb7015aec01431cc1641b870febbfc313356b73d1b7b55bfa67396976d9c0d"
+    },
+    "judge_selftest_script": {
+      "path": "../scripts/selftest_judge_direct_target.py",
+      "sha256": "ae0aec852b23036623f41ee43e1da3f9230e82c9631c60a45455889c59cc748f"
+    },
+    "judge_selftest_result": {
+      "path": "direct_target_judge_cpu_selftests.json",
+      "sha256": "44c8eeb80a93e7673e91e557e88178720e09e7e81ae8c2054e07a305cb74bc30",
+      "checks_passed": 21
+    }
+  },
+  "resource_and_reporting": {
+    "nodes": "four explicitly available A100 nodes, resource locks, three sustained quiet samples at >=120s intervals and an IB-quiet window",
+    "memory": "report max_memory_allocated by rank and persistent PG/buffer additions",
+    "production_code_modified": false,
+    "other_workspaces_modified": false,
+    "commit_or_merge": false,
+    "evidence_boundary": "comm+optimizer microbenchmark only; no complete engine step, optimizer-quality, training accuracy or convergence claim"
+  }
+}

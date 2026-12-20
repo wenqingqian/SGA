@@ -1,0 +1,67 @@
+{
+  "schema": "aligned-direct-total-scale-confirmation-v1",
+  "status": "COMPLETE_DP16_DP8_90_CELL_RUNS_VERIFIED",
+  "completion": {
+    "new_jobs": 18,
+    "new_cell_runs": 90,
+    "new_cells": 30,
+    "all_cells_resolvable": true,
+    "verification": "aligned_scale_verification.json",
+    "scales_data_sha256": "73f8a892c130e73fc0823308705e46de538a6a638de958a0972c2813d978ffba",
+    "scales_figure_sha256": "5c0cf3a44414178f991d7f2bdac26c10cf83c7f7c8c39d3d2d53e5881ce98b7e",
+    "original_dp32_unchanged": true
+  },
+  "reference": {
+    "figure": "reference/main_pic/tpi_direct_total_speedup.png",
+    "data": "reference/main_pic/tpi_direct_total_speedup.data",
+    "scope": "preserve the original DP32 figure/data and add DP16/DP8 with the same direct-total metric"
+  },
+  "matrix": {
+    "scales": [
+      16,
+      8
+    ],
+    "models": [
+      "llama",
+      "qwen",
+      "gpt"
+    ],
+    "ratios": [
+      0.1,
+      0.2,
+      0.3,
+      0.4,
+      0.5
+    ],
+    "independent_runs_per_model": [
+      1,
+      2,
+      3
+    ],
+    "jobs_per_scale": 9,
+    "cell_runs_per_scale": 45
+  },
+  "protocol": {
+    "warmup": 25,
+    "timed_iters": 120,
+    "trim": "original aligned confirmation trim90, sorted[15:105]",
+    "aggregate": "rank-MAX of rank-local trimmed means, then arithmetic mean over three independent runs",
+    "speedup_formula": "dense_total_ms_mean / scheme_total_ms_mean",
+    "dense_arm": "dense AllReduce + plain AdamW",
+    "baseline_arm": "V0 writeback slice=1 + masked-clear AdamW",
+    "ours_arm": "V2 aligned ready-range compact AdamW with explicit contributing-AR waits",
+    "arm_order": "reverse the complete aligned arm block on even run_id"
+  },
+  "validity": {
+    "numeric_gates": "small instrumented naive, small aligned lifecycle and real-geometry gates before timing",
+    "result_schema": "tpi-aligned-contribution-probe-v2",
+    "measurement_status": "MEASURED_CUDA_EVENTS",
+    "completion": "all four legs rc=0 for DP32, two for DP16 and one for DP8; content validation required before SKIP",
+    "source_tree": "SGA with the original frozen asset SHA pins"
+  },
+  "output": {
+    "raw": "data/aligned_confirmation_<scale>_<model>_run<id>/harness_result.json",
+    "summary": "data/aligned_<scale>_cell_summary.csv and aligned_<scale>_summary.json",
+    "main_pic": "tpi_direct_total_speedup_scales.data and scale-specific PNGs"
+  }
+}
