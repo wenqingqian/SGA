@@ -62,9 +62,12 @@ except ImportError:  # pragma: no cover
     _HAS_TRITON = False
 
 # Directory-table builder for the compact merge-join (compact_search=table):
-# the table is a pure function of the bucket idx (lower_bound(idx, j*1024)),
-# so the AdamW file's builder IS the AdamS one — one kernel, two templates.
-from sga.plugins.optimizer.adamw import build_dir_table  # noqa: F401
+# the table is a pure function of the bucket idx (fine lower_bound at the
+# shared stride), so the AdamW file's builder IS the AdamS one — one kernel,
+# two templates — and both table kernels consume the same fine stride.
+from sga.plugins.optimizer.adamw import (  # noqa: F401
+    _DIR_LB_DEPTH, _DIR_SHIFT, build_dir_table,
+)
 
 
 # Score name -> the kernel's compile-time EMIT_MODE branch (the AdamW map's
@@ -313,71 +316,40 @@ if _HAS_TRITON:
         lr, beta1, beta2, eps, weight_decay,
         coeff, inv_interval,
         rec_start, n_elements, k_total,
-        BLOCK_SIZE: tl.constexpr, TABLE_DEPTH: tl.constexpr,
-        LANE_DEPTH: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr, SUB_SHIFT: tl.constexpr,
+        LB_DEPTH: tl.constexpr,
         APPLY_COEFF: tl.constexpr, FOLD: tl.constexpr,
     ):
-        """Table-bracketed merge-join (compact_search=table), AdamS tail.
+        """Fine-table merge-join (compact_search=table), AdamS tail.
 
-        Identical contract to _adams_grad_correct_compact_kernel — same
-        records, same idx/values, same found set — with both scalar
-        lower_bounds seeded from the directory table instead of walking
-        [0, k_total] full-depth. The numerical-invariance chain (sorted
-        duplicate-free idx => unique lower_bound fixed point; table ==
-        searchsorted 'left'; tight brackets contain the true p/q; a
-        containing bracket bisects to the same p/q) is optimizer-agnostic
-        — the AdamW table kernel's docstring carries it in full. The
-        table itself is a per-cycle lazy derived field of BucketSupport
-        (the shared build_dir_table builder), frozen for the cycle's
-        lifetime, so staleness is structurally impossible.
+        Same contract as _adams_grad_correct_compact_kernel — identical
+        records, idx/values and found set — with the shared fine directory
+        table: each lane brackets its own stride ``1 << SUB_SHIFT``
+        sub-block (<= STRIDE selected entries) and pins its lower_bound in
+        LB_DEPTH = SUB_SHIFT + 1 vector rounds (5 instead of 11 on the
+        previous 1024-block table, the DCU wave64 win). The table is the
+        per-cycle lazy field of BucketSupport built by adamw's shared
+        build_dir_table, frozen for the cycle's lifetime.
         """
         pid = tl.program_id(0)
         offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         valid = offs < n_elements
         coords = rec_start + offs
 
-        c0 = rec_start + pid * BLOCK_SIZE
-        c1 = c0 + BLOCK_SIZE
-        # The table stride is hardcoded below (b = c0 >> 10) while
-        # BLOCK_SIZE is a constexpr: pin the coupling so a BLOCK change
-        # cannot silently desync the table lookup from the kernel's
-        # blocks (the builder's _BLOCK_SIZE is the same constant).
-        tl.static_assert(BLOCK_SIZE == 1024)
-        b = c0 >> 10
-        r = c0 & (BLOCK_SIZE - 1)
-
-        t0 = tl.load(tab_ptr + b)
-        a = t0
-        bb = tl.minimum(k_total, t0 + r)
-        for _ in tl.static_range(TABLE_DEPTH):
-            run = a < bb
-            mid = a + (bb - a) // 2
-            mv = tl.load(idx_ptr + mid, mask=run, other=2147483647)
-            a = tl.where(run & (mv < c0), mid + 1, a)
-            bb = tl.where(run & (mv >= c0), mid, bb)
-        p = a
-
-        t1 = tl.load(tab_ptr + b + 1)
-        a2 = t1
-        b2 = tl.minimum(k_total, t1 + r)
-        for _ in tl.static_range(TABLE_DEPTH):
-            run = a2 < b2
-            mid = a2 + (b2 - a2) // 2
-            mv = tl.load(idx_ptr + mid, mask=run, other=2147483647)
-            a2 = tl.where(run & (mv < c1), mid + 1, a2)
-            b2 = tl.where(run & (mv >= c1), mid, b2)
-        q = a2
-
-        la = tl.zeros([BLOCK_SIZE], tl.int32) + p
-        lb = tl.zeros([BLOCK_SIZE], tl.int32) + q
-        for _ in tl.static_range(LANE_DEPTH):
-            run = la < lb
+        sub = coords >> SUB_SHIFT
+        t0 = tl.load(tab_ptr + sub, mask=valid, other=0)
+        t1 = tl.load(tab_ptr + sub + 1, mask=valid, other=0)
+        la = t0
+        lb = t1
+        for _ in tl.static_range(LB_DEPTH):
+            run = valid & (la < lb)
             mid = la + (lb - la) // 2
-            mv = tl.load(idx_ptr + mid, mask=run, other=2147483647)
+            mv = tl.load(idx_ptr + mid, mask=run & (mid < k_total),
+                         other=2147483647)
             take = run & (mv < coords)
             la = tl.where(take, mid + 1, la)
             lb = tl.where(run & (~take), mid, lb)
-        inseg = la < q
+        inseg = valid & (la < t1) & (la < k_total)
         fidx = tl.load(idx_ptr + la, mask=inseg, other=-1)
         found = valid & inseg & (fidx == coords)
         val = tl.load(val_ptr + la, mask=found, other=0.0)
@@ -618,7 +590,7 @@ def adams_grad_correct_compact(
     if dir_table is not None:
         # Host contract for the table argument (the idx/values checks'
         # failure class — refuse loudly instead of corrupting silently):
-        # the kernel loads table[b] and table[b + 1] (b = c0 >> 10) as
+        # the kernel loads table[b] and table[b + 1] (b = c0 >> _DIR_SHIFT) as
         # raw int32 brackets, so a non-int32 or strided table feeds
         # garbage brackets and a table built for a smaller bucket reads
         # out of bounds — both silently drop gradients.
@@ -627,11 +599,12 @@ def adams_grad_correct_compact(
             f"int32 (raw int32 bracket loads), got {dir_table.dtype}, "
             f"contiguous={dir_table.is_contiguous()}"
         )
-        assert dir_table.numel() >= ((rec_start + n_elements - 1) >> 10) + 2, (
+        assert dir_table.numel() >= ((rec_start + n_elements - 1) >> _DIR_SHIFT) + 2, (
             f"adams_grad_correct_compact: dir_table has "
-            f"{dir_table.numel()} entries but the record's last block "
-            f"({(rec_start + n_elements - 1) >> 10}) needs its b+1 "
-            f"lookup (>= {((rec_start + n_elements - 1) >> 10) + 2} "
+            f"{dir_table.numel()} entries but the record's last fine "
+            f"sub-block ({(rec_start + n_elements - 1) >> _DIR_SHIFT}) "
+            f"needs its +1 lookup "
+            f"(>= {((rec_start + n_elements - 1) >> _DIR_SHIFT) + 2} "
             "entries) — table built for a smaller bucket reads out of "
             "bounds"
         )
@@ -642,14 +615,8 @@ def adams_grad_correct_compact(
             coeff, inv_interval,
             rec_start, n_elements, k_total,
             BLOCK_SIZE=_BLOCK_SIZE,
-            # Both table brackets hold <= 1024 candidates (r = c0 mod
-            # BLOCK <= 1023), which 10 rounds pin exactly. One round
-            # short and the r=1023 geometry bites: closed width-1023
-            # brackets with p/q at the far edge exit 9 rounds with
-            # a = true - 1, and the q-side drop commits every
-            # fully-selected block's last coordinate as 0.
-            TABLE_DEPTH=10,
-            LANE_DEPTH=_BLOCK_SIZE.bit_length(),
+            SUB_SHIFT=_DIR_SHIFT,
+            LB_DEPTH=_DIR_LB_DEPTH,
             APPLY_COEFF=coeff != 1.0,
             FOLD=fold,
         )

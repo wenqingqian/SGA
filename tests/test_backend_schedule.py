@@ -581,7 +581,9 @@ def test_block_ranges_reuse_existing_directory_table(monkeypatch):
     support = _support([5, 2500, 8500, 9000], 10000)
     bounds = ((0, 2), (2, 4))
     idx = support.idx
-    keys = torch.arange(0, 10000 + 2048, RANGE_BLOCK, dtype=idx.dtype)
+    from sga.plugins.optimizer.adamw import _DIR_STRIDE
+    keys = torch.arange(0, 10000 + 2 * _DIR_STRIDE, _DIR_STRIDE,
+                        dtype=idx.dtype)
     support._dir_table = torch.searchsorted(idx, keys)
     def forbidden(*_args, **_kwargs):
         raise AssertionError("searchsorted ran despite the cached directory table")

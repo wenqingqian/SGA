@@ -81,6 +81,16 @@ _TRITON_SCORE_MAP = {
 
 _BLOCK_SIZE = 1024
 
+# Compact merge-join directory-table granularity. A fine table at stride 16
+# bounds each lane's lower_bound to <= 16 sorted indices, so the lane search
+# takes only 5 vector rounds instead of 11 over a 1024-element block. This is
+# a substantial win on DCU (wave64, Triton/HIP): the 1024-lane gather-search
+# loop was the compact kernel's hotspot there. The table is cheap to build
+# (~4 ms at 1.2B elements) and lives once per selection cycle.
+_DIR_SHIFT = 4
+_DIR_STRIDE = 1 << _DIR_SHIFT
+_DIR_LB_DEPTH = _DIR_SHIFT + 1
+
 
 if _HAS_TRITON:
 
@@ -324,9 +334,9 @@ if _HAS_TRITON:
     @triton.jit
     def _build_dir_table_kernel(
         idx_ptr, table_ptr, k_total, n_table,
-        W: tl.constexpr, BLOCK: tl.constexpr, DEPTH: tl.constexpr,
+        W: tl.constexpr, STRIDE: tl.constexpr, DEPTH: tl.constexpr,
     ):
-        """Directory table: table[j] == lower_bound(idx, j*BLOCK).
+        """Directory table: table[j] == lower_bound(idx, j*STRIDE).
 
         Each table entry is an INDEPENDENT per-lane bisection over
         [0, k_total] (no cross-lane reduction, no atomics) — W entries per
@@ -337,7 +347,7 @@ if _HAS_TRITON:
         pid = tl.program_id(0)
         j = pid * W + tl.arange(0, W)
         jv = j < n_table
-        key = j * BLOCK
+        key = j * STRIDE
         a = tl.zeros([W], dtype=tl.int32)
         b = tl.zeros([W], dtype=tl.int32) + k_total
         for _ in tl.static_range(DEPTH):
@@ -355,90 +365,47 @@ if _HAS_TRITON:
         bias_correction1, bias_correction2,
         coeff, inv_interval,
         rec_start, n_elements, k_total,
-        BLOCK_SIZE: tl.constexpr, TABLE_DEPTH: tl.constexpr,
-        LANE_DEPTH: tl.constexpr,
+        BLOCK_SIZE: tl.constexpr, SUB_SHIFT: tl.constexpr,
+        LB_DEPTH: tl.constexpr,
         APPLY_COEFF: tl.constexpr, FOLD: tl.constexpr,
     ):
-        """Table-bracketed merge-join (compact_search=table).
+        """Fine-table merge-join (compact_search=table).
 
-        Identical contract to _grad_correct_compact_kernel — same records,
-        same idx/values, same found set — with both scalar lower_bounds
-        seeded from the directory table instead of walking [0, k_total]
-        full-depth: for c0 in block b (r = c0 mod BLOCK),
-            p in [table[b],     min(k, table[b] + r)]     (<=1024 candidates)
-            q in [table[b+1], min(k, table[b+1] + r)]   (same remainder r)
-        so TABLE_DEPTH = 10 rounds pin each exactly (entries in [j*BLOCK,
-        c0) are <= r distinct integers — dedup makes the pigeonhole hold).
+        Same contract as _grad_correct_compact_kernel — same records, same
+        idx/values, same found set — with a fine directory table at stride
+        ``1 << SUB_SHIFT``: each lane looks up the bracket for its own
+        fine sub-block [j*STRIDE, (j+1)*STRIDE), which holds at most STRIDE
+        sorted selected indices. LB_DEPTH = SUB_SHIFT + 1 vector rounds
+        then pin the lane's lower_bound exactly (unique fixed point, as in
+        the coarser table form) — on DCU wave64 this cuts the compact
+        kernel's gather-search rounds from 11 to 5 versus a 1024-block
+        table, making compact AdamW faster than the masked path.
 
-        Numerical-invariance chain, four links: (i) idx is sorted and
-        duplicate-free (compact_mask_u8's construction + count/fill assert)
-        => lower_bound has a unique fixed point; (ii) the table equals
-        torch.searchsorted 'left' elementwise (pinned by a dedicated test
-        leg — a containment-preserving table error is invisible to every
-        downstream check, so exactness is the ONLY hard pin); (iii) the
-        tight brackets above CONTAIN the true p/q (monotonicity +
-        pigeonhole, for any table built by (ii)); (iv) a containing
-        bracket bisects to the SAME unique p/q => same lane reads, same
-        found set, same values. The m/v/param tail is
-        statement-identical to the plain kernel; ulp-level (per-
-        compilation FMA contraction — the table loads perturb LLVM's
-        contraction of the tail vs the plain kernel), never bitwise,
-        pinned by the fired-set + few-ulp A/B test legs.
-
-        The table is a per-cycle lazy derived field of BucketSupport: it
-        is built from the bucket idx, which is frozen for the cycle's
-        lifetime, so staleness is structurally impossible. Table tail
-        sentinel: entries at keys >= the last coordinate hold k (the
-        searchsorted convention), and n_table covers the b+1 lookup of
-        the last block plus one extra slot.
+        The table is a per-cycle lazy derived field of BucketSupport built
+        from frozen idx; entries at keys >= the last coordinate hold k
+        (searchsorted 'left' convention) and n_table covers the last
+        sub-block's +1 lookup plus one sentinel slot. The m/v/param
+        arithmetic is statement-identical to the masked kernel.
         """
         pid = tl.program_id(0)
         offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
         valid = offs < n_elements
         coords = rec_start + offs
 
-        c0 = rec_start + pid * BLOCK_SIZE
-        c1 = c0 + BLOCK_SIZE
-        # The table stride is hardcoded below (b = c0 >> 10) while
-        # BLOCK_SIZE is a constexpr: pin the coupling so a BLOCK change
-        # cannot silently desync the table lookup from the kernel's
-        # blocks (the builder's _BLOCK_SIZE is the same constant).
-        tl.static_assert(BLOCK_SIZE == 1024)
-        b = c0 >> 10
-        r = c0 & (BLOCK_SIZE - 1)
-
-        t0 = tl.load(tab_ptr + b)
-        a = t0
-        bb = tl.minimum(k_total, t0 + r)
-        for _ in tl.static_range(TABLE_DEPTH):
-            run = a < bb
-            mid = a + (bb - a) // 2
-            mv = tl.load(idx_ptr + mid, mask=run, other=2147483647)
-            a = tl.where(run & (mv < c0), mid + 1, a)
-            bb = tl.where(run & (mv >= c0), mid, bb)
-        p = a
-
-        t1 = tl.load(tab_ptr + b + 1)
-        a2 = t1
-        b2 = tl.minimum(k_total, t1 + r)
-        for _ in tl.static_range(TABLE_DEPTH):
-            run = a2 < b2
-            mid = a2 + (b2 - a2) // 2
-            mv = tl.load(idx_ptr + mid, mask=run, other=2147483647)
-            a2 = tl.where(run & (mv < c1), mid + 1, a2)
-            b2 = tl.where(run & (mv >= c1), mid, b2)
-        q = a2
-
-        la = tl.zeros([BLOCK_SIZE], tl.int32) + p
-        lb = tl.zeros([BLOCK_SIZE], tl.int32) + q
-        for _ in tl.static_range(LANE_DEPTH):
-            run = la < lb
+        sub = coords >> SUB_SHIFT
+        t0 = tl.load(tab_ptr + sub, mask=valid, other=0)
+        t1 = tl.load(tab_ptr + sub + 1, mask=valid, other=0)
+        la = t0
+        lb = t1
+        for _ in tl.static_range(LB_DEPTH):
+            run = valid & (la < lb)
             mid = la + (lb - la) // 2
-            mv = tl.load(idx_ptr + mid, mask=run, other=2147483647)
+            mv = tl.load(idx_ptr + mid, mask=run & (mid < k_total),
+                         other=2147483647)
             take = run & (mv < coords)
             la = tl.where(take, mid + 1, la)
             lb = tl.where(run & (~take), mid, lb)
-        inseg = la < q
+        inseg = valid & (la < t1) & (la < k_total)
         fidx = tl.load(idx_ptr + la, mask=inseg, other=-1)
         found = valid & inseg & (fidx == coords)
         write_mask = valid
@@ -472,28 +439,28 @@ if _HAS_TRITON:
 def build_dir_table(idx: torch.Tensor, total_n: int) -> torch.Tensor:
     """int32 directory table for the compact merge-join (host wrapper).
 
-    ``table[j] == lower_bound(idx, j*1024)`` for j in [0, n_table), with
-    n_table = (total_n >> 10) + 2 covering the last block's b+1 lookup
-    plus one sentinel slot; keys past the bucket hold k (the
-    torch.searchsorted 'left' convention). Built once per selection cycle
-    from the frozen bucket idx. No triton / CPU: the
-    caller's fallback path never asks for a table.
+    ``table[j] == lower_bound(idx, j*_DIR_STRIDE)`` for j in [0, n_table),
+    with n_table = (total_n >> _DIR_SHIFT) + 2 covering the last fine
+    sub-block's +1 lookup plus one sentinel slot; keys past the bucket hold
+    k (the torch.searchsorted 'left' convention). Built once per selection
+    cycle from the frozen bucket idx. No triton / CPU: the caller's
+    fallback path never asks for a table.
     """
     k = idx.numel()
-    n_table = (total_n >> 10) + 2
+    n_table = (total_n >> _DIR_SHIFT) + 2
     assert _HAS_TRITON, "build_dir_table requires triton (CUDA compact path)"
     # int32 offset contract (the compact kernel's precedent): the kernel
-    # forms j*BLOCK and t0 + r as int32 — crossing 2^31 wraps the table
+    # forms j*STRIDE and t0 + r as int32 — crossing 2^31 wraps the table
     # keys/brackets silently.
-    assert (n_table - 1) * _BLOCK_SIZE < 2 ** 31, (
-        f"build_dir_table: (n_table-1)*BLOCK = "
-        f"{(n_table - 1) * _BLOCK_SIZE} must stay < 2^31 (int32 table keys)"
+    assert (n_table - 1) * _DIR_STRIDE < 2 ** 31, (
+        f"build_dir_table: (n_table-1)*STRIDE = "
+        f"{(n_table - 1) * _DIR_STRIDE} must stay < 2^31 (int32 table keys)"
     )
     table = torch.empty(n_table, dtype=torch.int32, device=idx.device)
     grid = ((n_table + _BLOCK_SIZE - 1) // _BLOCK_SIZE,)
     _build_dir_table_kernel[grid](
         idx, table, k, n_table,
-        W=_BLOCK_SIZE, BLOCK=_BLOCK_SIZE,
+        W=_BLOCK_SIZE, STRIDE=_DIR_STRIDE,
         DEPTH=max(1, (k + 1).bit_length()),
     )
     return table
@@ -730,7 +697,7 @@ def adamw_grad_correct_compact(
     if dir_table is not None:
         # Host contract for the table argument (the idx/values checks'
         # failure class — refuse loudly instead of corrupting silently):
-        # the kernel loads table[b] and table[b + 1] (b = c0 >> 10) as
+        # the kernel loads table[b] and table[b + 1] (b = c0 >> _DIR_SHIFT) as
         # raw int32 brackets, so a non-int32 or strided table feeds
         # garbage brackets and a table built for a smaller bucket reads
         # out of bounds — both silently drop gradients.
@@ -739,11 +706,12 @@ def adamw_grad_correct_compact(
             f"int32 (raw int32 bracket loads), got {dir_table.dtype}, "
             f"contiguous={dir_table.is_contiguous()}"
         )
-        assert dir_table.numel() >= ((rec_start + n_elements - 1) >> 10) + 2, (
+        assert dir_table.numel() >= ((rec_start + n_elements - 1) >> _DIR_SHIFT) + 2, (
             f"adamw_grad_correct_compact: dir_table has "
-            f"{dir_table.numel()} entries but the record's last block "
-            f"({(rec_start + n_elements - 1) >> 10}) needs its b+1 "
-            f"lookup (>= {((rec_start + n_elements - 1) >> 10) + 2} "
+            f"{dir_table.numel()} entries but the record's last fine "
+            f"sub-block ({(rec_start + n_elements - 1) >> _DIR_SHIFT}) "
+            f"needs its +1 lookup "
+            f"(>= {((rec_start + n_elements - 1) >> _DIR_SHIFT) + 2} "
             "entries) — table built for a smaller bucket reads out of "
             "bounds"
         )
@@ -755,17 +723,8 @@ def adamw_grad_correct_compact(
             coeff, inv_interval,
             rec_start, n_elements, k_total,
             BLOCK_SIZE=_BLOCK_SIZE,
-            # Both table brackets hold <= 1024 candidates (r = c0 mod
-            # BLOCK <= 1023), which 10 rounds pin exactly. One round
-            # short and the r=1023 geometry bites: closed width-1023
-            # brackets with p/q at the far edge exit 9 rounds with
-            # a = true - 1, and the q-side drop commits every
-            # fully-selected block's last coordinate as 0 (the ulp
-            # asserts catch it; the p-side under-convergence alone is
-            # lane-absorbed — the lane search re-derives within [p, q)).
-            # tests/test_kernels_gpu.py's r=1023 leg bites exactly there.
-            TABLE_DEPTH=10,
-            LANE_DEPTH=_BLOCK_SIZE.bit_length(),
+            SUB_SHIFT=_DIR_SHIFT,
+            LB_DEPTH=_DIR_LB_DEPTH,
             APPLY_COEFF=coeff != 1.0,
             FOLD=fold,
         )

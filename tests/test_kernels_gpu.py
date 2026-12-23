@@ -45,6 +45,7 @@ from sga.kernels_torch import (
 )
 from sga.support import BucketSupport, block_idx_from_mask
 from sga.plugins.optimizer.adamw import (
+    _DIR_STRIDE,
     adamw_grad_correct,
     adamw_grad_correct_compact,
     build_dir_table,
@@ -651,15 +652,15 @@ def test_compact_grad_correct_dir_table():
     construction). The consumer legs pin: fired-set equality vs the
     bisection form (the integer path), the fp tail to the measured
     contraction class, same-binary rerun stability, the r=1023
-    extreme-residue geometry (every p/q at its bracket's far edge)
-    through the writeback oracle chain, and bisecting brackets over
-    sparse idx (rec_start 1/500 legs put r = c0 mod 1024 != 0 in every
-    block). The r=1023 leg BITES TABLE_DEPTH=9: closed width-1023
-    brackets with the true p/q at the far edge exit 9 rounds with
-    a = true - 1, and the q-side drop makes every fully-selected block's
-    last coordinate fail its equality probe (committed 0) — exactly what
-    the m/v ulp asserts catch (the p-side under-convergence alone is
-    lane-absorbed: the lane search re-derives within [p, q)).
+    extreme-residue geometry (residue 15, every p/q at its fine table
+    bracket's far edge) through the writeback oracle chain, and bisecting
+    brackets over sparse idx (rec_start 1/500 legs put a nonzero residue
+    mod 16 in every block). The r=1023 leg BITES LB_DEPTH shortfalls:
+    closed width-16 brackets with the true p/q at the far edge need all
+    rounds to converge, otherwise the q-side drop commits a fully-selected
+    coordinate as 0 — exactly what the m/v ulp asserts catch (the p-side
+    under-convergence alone is lane-absorbed: the lane search re-derives
+    within [p, q)).
     """
 
     device = "cuda"
@@ -685,7 +686,7 @@ def test_compact_grad_correct_dir_table():
         idx = mask.nonzero(as_tuple=True)[0].to(torch.int32).to(device)
         table = build_dir_table(idx, nn)
         keys = torch.arange(table.numel(), device=device,
-                            dtype=torch.int64) * 1024
+                            dtype=torch.int64) * _DIR_STRIDE
         ref = torch.searchsorted(idx.long(), keys)
         assert torch.equal(table.long(), ref), (
             f"table != searchsorted 'left' ({tag}) — the only hard pin "
@@ -709,10 +710,10 @@ def test_compact_grad_correct_dir_table():
     except AssertionError as e:
         assert "2^31" in str(e), e
     # companion happy path just below the guard's edge (host arithmetic:
-    # (((2^31 - 2048) >> 10) + 1) * 1024 = 2^31 - 1024 < 2^31) must NOT
-    # raise — no oversized tensor is constructed, the 8-entry idx slice
-    # keeps the launch trivial
-    build_dir_table(idx[:8].contiguous(), (1 << 31) - 1024 * 2)
+    # (((2^31 - 32) >> 4) + 1) * 16 = 2^31 - 16 < 2^31) must NOT raise —
+    # no oversized tensor is constructed, the 8-entry idx slice keeps the
+    # launch trivial
+    build_dir_table(idx[:8].contiguous(), (1 << 31) - _DIR_STRIDE * 2)
 
     # BucketSupport.dir_table: lazy, cached per cycle, == searchsorted
     torch.manual_seed(42)  # per-leg seed (cf. the TB leg above)
@@ -725,7 +726,7 @@ def test_compact_grad_correct_dir_table():
         t1.long(),
         torch.searchsorted(bs.idx.long(),
                            torch.arange(t1.numel(), device=device,
-                                        dtype=torch.int64) * 1024)), \
+                                        dtype=torch.int64) * _DIR_STRIDE)), \
         "BucketSupport.dir_table != searchsorted"
     del bs, t1, t2
 
@@ -737,7 +738,7 @@ def test_compact_grad_correct_dir_table():
     # ulp of 0.9*m — each kernel's own summation rounding decides that
     # boundary); m/v/param in the measured contraction class. The
     # rec_start legs matter beyond the whole-bucket form: rec_start 1/500
-    # leave r = c0 mod 1024 != 0 in every block, so the TABLE_DEPTH
+    # leave a nonzero residue mod 16 in every block, so the LB_DEPTH
     # bracket loops actually bisect over sparse idx (at r == 0 both
     # brackets collapse to width 0 — p/q are direct table reads, zero
     # probes executed).
@@ -822,8 +823,8 @@ def test_compact_grad_correct_dir_table():
 
     # --- two records, one shared table (the production loop's shape:
     # _records_pass_compact hands every record the SAME bucket-level
-    # table and values, only rec_start differs — record 1's b = c0 >> 10
-    # must index the table record 0 consumed, built once over the full
+    # table and values, only rec_start differs — record 1's fine sub-block
+    # index must index the table record 0 consumed, built once over the full
     # bucket width; a per-record rebuild would hide a shared-table
     # indexing bug). Two-record harness pattern of the bisection-path test,
     # record boundary NOT block-aligned so record 1 starts mid-block
@@ -884,13 +885,13 @@ def test_compact_grad_correct_dir_table():
                                f"table-vs-bisection {name}, two records")
 
     # --- r=1023 extreme residue: start 1023 over a full-dense bucket —
-    # every block's true p/q sits exactly at table[b]+1023 /
-    # table[b+1]+1023, the widest 1024-candidate brackets. This leg BITES
-    # a TABLE_DEPTH shortfall: 9 rounds exit with a = true - 1 and the
-    # q-side drop commits each fully-selected block's last coordinate as
-    # 0, which the m/v ulp asserts below catch (the p-side
-    # under-convergence alone is lane-absorbed — the lane search
-    # re-derives within [p, q)). No bitwise instrument here by construction: a["g"] is
+    # every fine sub-block's true p/q sits at the far edge (residue 15)
+    # of its 16-entry bracket. This leg BITES an LB_DEPTH shortfall:
+    # under-converged brackets exit with a = true - 1 and the q-side drop
+    # commits each fully-selected sub-block's last coordinate as 0, which
+    # the m/v ulp asserts below catch (the p-side under-convergence alone
+    # is lane-absorbed — the lane search re-derives within [p, q)). No
+    # bitwise instrument here by construction: a["g"] is
     # never written (no fold) and the oracle zeroes b["g"] — found-set
     # sensitivity is carried by the ulp legs; the grad-bitwise pin lives
     # in the A/B legs' rerun-stability assert.

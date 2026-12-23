@@ -87,10 +87,13 @@ def _block_fields(support, bounds):
     else:
         dense = idx.new_tensor([0, n])
     if support._dir_table is not None:
-        # The optimizer's table mode already caches exactly these lower bounds
-        # for the cycle. Reuse it when present without forcing table creation
-        # on bisection/CPU paths.
-        compact = support._dir_table[dense // RANGE_BLOCK]
+        # The optimizer's fine directory table already caches these lower
+        # bounds at stride 1 << _DIR_SHIFT.  Dense cuts are RANGE_BLOCK
+        # aligned (1024, a multiple of the table stride), so dividing by the
+        # table stride indexes the exact lower_bound entry.  Reuse it when
+        # present without forcing table creation on bisection/CPU paths.
+        from sga.plugins.optimizer.adamw import _DIR_SHIFT
+        compact = support._dir_table[dense >> _DIR_SHIFT]
     else:
         compact = torch.searchsorted(idx, dense)
     cuts, compact_cuts = torch.stack((dense, compact)).cpu().tolist()
