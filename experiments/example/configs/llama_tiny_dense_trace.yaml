@@ -25,9 +25,11 @@ experiment:
     hostfile: ./experiments/example/hostfile.txt
   cmds:
     before_start: |
-      source /root/miniconda3/etc/profile.d/conda.sh && conda activate flagscale
-      source "${SGA_FRAMEWORK_ROOT:?set SGA_FRAMEWORK_ROOT to the workspace root}"/SGA/env.sh --check
-      export LD_LIBRARY_PATH=/root/miniconda3/envs/flagscale/lib:\${LD_LIBRARY_PATH}
+      if [ -f /root/miniconda3/etc/profile.d/conda.sh ]; then
+        source /root/miniconda3/etc/profile.d/conda.sh && conda activate flagscale
+        export LD_LIBRARY_PATH=/root/miniconda3/envs/flagscale/lib:$LD_LIBRARY_PATH
+      fi
+      source "$SGA_FRAMEWORK_ROOT/SGA/env.sh" --check
       export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
   envs:
     CUDA_VISIBLE_DEVICES: 0,1,2,3,4,5,6,7
@@ -56,6 +58,11 @@ sga:
   sga_selection_ratio_percent: 10
   sga_optimizer: adamw
   sga_backend: torch_pipelined_index
+  # DCU container: the high-priority twin NCCL group fails its warmup with
+  # hipErrorOutOfMemory; fall back to the safe serial transport.
+  sga_backend_high_priority_group: false
+  sga_backend_schedule: serial
+  sga_backend_join: eager
 
   # Trace capture. run_example.sh overrides dir/branch/window/step count.
   sga_trace_dir: null
@@ -73,6 +80,12 @@ train:
     pipeline_model_parallel_size: 1
     disable_bias_linear: True
     use_flash_attn: True
+    # TE/Apex are unavailable in this container; disable the TE/Apex-only
+    # fused kernels (RoPE fusion, fused layer norm, fused grad accumulation).
+    no_rope_fusion: True
+    no_persist_layer_norm: True
+    no_gradient_accumulation_fusion: True
+    no_masked_softmax_fusion: True
     sequence_parallel: True
     use_distributed_optimizer: False
     data_parallel_sharding_strategy: no_shard
@@ -90,7 +103,8 @@ train:
       save_interval: 100000
 
   model:
-    transformer_impl: transformer_engine
+    # transformer_engine is not installed in this container; use the local impl.
+    transformer_impl: local
     num_layers: 4
     hidden_size: 512
     ffn_hidden_size: 2048
@@ -133,5 +147,6 @@ train:
     tokenizer:
       tokenizer_type: HuggingFaceTokenizer
       tokenizer_model: /path/to/sga_framework/data/llama3_dataset
-      padded_vocab_size: 64320
+      # Standard Meta Llama 3 tokenizer used here has 128256 tokens.
+      padded_vocab_size: 128256
       make_vocab_size_divisible_by: 64

@@ -53,9 +53,17 @@ except ImportError:
     tl = None
 else:
     if triton.__version__ != "3.5.0":
-        raise RuntimeError(
-            "sga.replay.kernels pins triton==3.5.0 (the conformance "
-            f"recipe is stack-specific), found {triton.__version__}")
+        if MODE != "auto":
+            # Kernels are explicitly disabled (REPLAY_FUSED_KERNEL=off /
+            # non-auto): no triton kernel can launch, so an out-of-pin
+            # triton build (e.g. this container's DCU DTK build) is harmless
+            # and the torch eager path runs.
+            triton = None
+            tl = None
+        else:
+            raise RuntimeError(
+                "sga.replay.kernels pins triton==3.5.0 (the conformance "
+                f"recipe is stack-specific), found {triton.__version__}")
 
 _WARNED = False
 
