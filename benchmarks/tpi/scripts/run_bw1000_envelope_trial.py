@@ -147,15 +147,12 @@ def gpu_edge_temps():
         out = subprocess.run(
             [hy_smi, "--showtemp"], capture_output=True, text=True, timeout=8)
         temps = {}
-        cur = None
         for line in out.stdout.splitlines():
-            m = re.search(r"HCU\[(\d+)\]", line)
+            m = re.search(
+                r"HCU\[(\d+)\].*Temperature \(Sensor edge\).*?:\s*([0-9.]+)",
+                line)
             if m:
-                cur = int(m.group(1))
-            elif "Temperature (Sensor edge)" in line and cur is not None:
-                m2 = re.search(r":\s*([0-9.]+)", line)
-                if m2:
-                    temps[str(cur)] = float(m2.group(1))
+                temps[m.group(1)] = float(m.group(2))
         return temps
     except Exception:
         return {}
@@ -194,6 +191,7 @@ def run_model_job(model, ratios_str, run_id, trial_host_dir, cooldown_left, dead
         "ROCR_VISIBLE_DEVICES": GPUS,
         "HIP_VISIBLE_DEVICES": GPUS,
         "EXPECTED_WORLD": str(WORLD),
+        "WORLD": str(WORLD),
         "WORLD_SIZE": str(WORLD),
         "SGA_ROOT": CONT_SGA,
         "TPI_ASSET_ROOT": f"{CONT_WS}/tpi_assets",
