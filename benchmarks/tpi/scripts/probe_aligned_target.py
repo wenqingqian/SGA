@@ -330,8 +330,8 @@ def main():
     if args.numeric_only and not args.smoke:
         raise ValueError("numeric-only is a development smoke and needs --smoke")
     expected_world = int(os.environ.get("EXPECTED_WORLD", "32"))
-    if expected_world not in (8, 16, 32):
-        raise ValueError(f"EXPECTED_WORLD must be 8, 16 or 32: {expected_world}")
+    if expected_world not in (4, 8, 16, 32):
+        raise ValueError(f"EXPECTED_WORLD must be 4, 8, 16 or 32: {expected_world}")
     if not args.numeric_only and not args.smoke and int(os.environ["WORLD_SIZE"]) != expected_world:
         raise ValueError(f"direct performance comparison requires world={expected_world}")
     reference_assets = validate_reference_assets()
