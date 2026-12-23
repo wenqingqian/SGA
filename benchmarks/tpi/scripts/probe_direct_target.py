@@ -201,8 +201,13 @@ def pending_gate_negative_control():
     with torch.cuda.stream(stream):
         pending = torch.cuda.Event()
         pending.record(stream)
+    # Record the independent stop event on its own non-default stream: on
+    # DCU/HIP the legacy default stream intermittently waits on the blocker
+    # stream, which would synchronize the pending work and mask the gate.
+    stop_stream = torch.cuda.Stream()
     stop = torch.cuda.Event()
-    stop.record()
+    with torch.cuda.stream(stop_stream):
+        stop.record(stop_stream)
     stop.synchronize()
     rejected = False
     try:
