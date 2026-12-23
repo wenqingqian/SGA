@@ -17,7 +17,6 @@ import json
 import math
 import os
 import re
-import shutil
 import signal
 import socket
 import subprocess
@@ -185,7 +184,7 @@ def run_model_job(model, ratios_str, run_id, trial_host_dir, cooldown_left, dead
 
     out_host = trial_host_dir / f"{model}_run{run_id}"
     if out_host.exists():
-        shutil.rmtree(out_host)
+        raise RuntimeError(f"refusing to overwrite existing job dir {out_host}")
     out_host.mkdir(parents=True, exist_ok=False)
     out_c = host_to_container(out_host)
     log_host = out_host / "console_wrapper.log"
@@ -356,15 +355,11 @@ def main():
     seed_val = int(seed_str) if seed_str else 1
     run_id = abs(seed_val) if abs(seed_val) >= 1 else 1
 
-    exp_id = os.environ.get("AGENTSPACE_PLAN_ID", "manual")
-    run_label = os.environ.get("AGENTSPACE_RUN_ID", "") or f"manual_{int(time.time())}"
     cfg_hash = hashlib.sha256(
         json.dumps(cfg, sort_keys=True, separators=(",", ":")).encode("utf-8")
     ).hexdigest()[:10]
-    trial_host_dir = (
-        WS_HOST / "tpi_data" / "envelope_trials"
-        / f"{exp_id}_{run_label}_s{seed_val}_{cfg_hash}"
-    )
+    out_path = Path(args.metrics_out).resolve()
+    trial_host_dir = out_path.parent / f"tpi_raw_s{seed_val}_{cfg_hash}"
     trial_host_dir.mkdir(parents=True, exist_ok=True)
     (trial_host_dir / "trial_config.json").write_text(
         json.dumps(cfg, indent=2, sort_keys=True) + "\n", encoding="utf-8")
