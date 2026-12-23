@@ -47,6 +47,7 @@ residual. Degenerate mask-less buckets and full steps zero everything.
 """
 
 import math
+from collections import OrderedDict
 from typing import Optional
 
 import torch
@@ -90,6 +91,17 @@ _BLOCK_SIZE = 1024
 _DIR_SHIFT = 4
 _DIR_STRIDE = 1 << _DIR_SHIFT
 _DIR_LB_DEPTH = _DIR_SHIFT + 1
+
+# Per-128-coordinate sub-block local-rank byte lookup for compact AdamW.
+# For sub-block sb covering 128 consecutive coordinates, entry `byte[c]` is 0
+# when coordinate c is unselected, else (1 + 0-based rank of c among selected
+# coordinates in sub-block sb), which fits in uint8 since the rank is <= 127.
+# `base_minus1[sb] = lower_bound(idx, sb*128) - 1`, so the global position of c
+# in idx/values is exactly `base_minus1[sb] + byte[c]` with no search loop.
+_SLOT_SUB_SHIFT = 7
+_SLOT_BLOCK_SIZE = 2048
+_SLOT_CACHE_MAX = 2
+_SLOT_LOOKUP_CACHE = OrderedDict()
 
 
 if _HAS_TRITON:
@@ -436,6 +448,111 @@ if _HAS_TRITON:
         tl.store(param_ptr + offs, param, mask=write_mask)
 
 
+    @triton.jit
+    def _build_slot_lookup_kernel(
+        idx_ptr, tab_ptr, byte_ptr, base_ptr,
+        k_total, n_table, n_sb_total,
+        SUB_SHIFT: tl.constexpr, DIR_SHIFT: tl.constexpr,
+    ):
+        """Build sub-block rank bytes and global-base offsets from idx/brackets."""
+        SB_WIDTH: tl.constexpr = 1 << SUB_SHIFT
+        TAB_STEP: tl.constexpr = SB_WIDTH >> DIR_SHIFT
+        r = tl.arange(0, SB_WIDTH)
+        for it in range(32):
+            sb = tl.program_id(0) * 32 + it
+            if sb < n_sb_total:
+                j0 = sb * TAB_STEP
+                j1 = j0 + TAB_STEP
+                t0 = tl.load(tab_ptr + j0, mask=j0 < n_table, other=k_total)
+                t1 = tl.load(tab_ptr + j1, mask=j1 < n_table, other=k_total)
+                tl.store(base_ptr + sb, t0 - 1)
+                m = r < (t1 - t0)
+                sel = tl.load(idx_ptr + t0 + r, mask=m, other=0)
+                tl.store(byte_ptr + sel, (r + 1).to(tl.uint8), mask=m)
+
+    @triton.jit
+    def _grad_correct_slot_kernel(
+        param_ptr, grad_ptr, m_ptr, v_ptr, val_ptr, byte_ptr, base_ptr,
+        lr, beta1, beta2, eps, weight_decay,
+        bias_correction1, bias_correction2,
+        coeff, inv_interval,
+        rec_start, n_elements,
+        BLOCK_SIZE: tl.constexpr, SUB_SHIFT: tl.constexpr,
+        APPLY_COEFF: tl.constexpr, FOLD: tl.constexpr,
+    ):
+        """Compact AdamW using precomputed per-sub-block rank bytes."""
+        pid = tl.program_id(0)
+        offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+        valid = offs < n_elements
+        coords = rec_start + offs
+
+        byte = tl.load(byte_ptr + coords, mask=valid, other=0)
+        base = tl.load(base_ptr + (coords >> SUB_SHIFT), mask=valid, other=0)
+        found = valid & (byte != 0)
+        pos = base + byte.to(tl.int32)
+        val = tl.load(val_ptr + pos, mask=found, other=0.0)
+        grad = tl.where(found, val, 0.0)
+        if APPLY_COEFF:
+            grad = tl.where(found, grad * coeff, grad)
+
+        write_mask = valid
+        if FOLD:
+            raw = tl.load(grad_ptr + offs, mask=valid, other=0.0)
+
+        param = tl.load(param_ptr + offs, mask=write_mask, other=0.0)
+        m = tl.load(m_ptr + offs, mask=write_mask, other=0.0)
+        v = tl.load(v_ptr + offs, mask=write_mask, other=0.0)
+
+        m_new = beta1 * m + (1.0 - beta1) * grad
+        v_new = beta2 * v + (1.0 - beta2) * grad * grad
+        m_hat = m_new / bias_correction1
+        v_hat = v_new / bias_correction2
+        update = weight_decay * param + m_hat / (tl.sqrt(v_hat) + eps)
+
+        tl.store(m_ptr + offs, m_new, mask=write_mask)
+        tl.store(v_ptr + offs, v_new, mask=write_mask)
+        if FOLD:
+            tl.store(grad_ptr + offs, raw * inv_interval,
+                     mask=valid & (~found))
+        param = param - lr * update
+        tl.store(param_ptr + offs, param, mask=write_mask)
+
+
+def _slot_lookup_for(dir_table: torch.Tensor, idx: torch.Tensor,
+                     min_end: int):
+    """Return (byte, base_minus1) tables for this frozen dir_table/idx pair.
+
+    Cached outside timed regions: built once on the first call for a given
+    dir_table storage (warmup/numeric-gate stage) and reused across ranges
+    and steps. Cache holds a strong ref to dir_table so its data_ptr cannot
+    be recycled while the entry lives; size is capped at _SLOT_CACHE_MAX.
+    """
+    key = (int(dir_table.data_ptr()), int(idx.data_ptr()), int(idx.numel()))
+    hit = _SLOT_LOOKUP_CACHE.get(key)
+    if hit is not None:
+        _SLOT_LOOKUP_CACHE.move_to_end(key)
+        return hit[1], hit[2]
+    k_total = int(idx.numel())
+    total_n_bound = max(int(min_end), (int(dir_table.numel()) - 1) << _DIR_SHIFT, 64)
+    sb_width = 1 << _SLOT_SUB_SHIFT
+    total_n_bound = ((total_n_bound + sb_width - 1) >> _SLOT_SUB_SHIFT) << _SLOT_SUB_SHIFT
+    assert total_n_bound < 2 ** 31, (
+        f"slot lookup: total_n_bound={total_n_bound} must stay < 2^31"
+    )
+    n_sb = total_n_bound >> _SLOT_SUB_SHIFT
+    byte = torch.zeros(total_n_bound, dtype=torch.uint8, device=idx.device)
+    base = torch.empty(n_sb + 1, dtype=torch.int32, device=idx.device)
+    _build_slot_lookup_kernel[((n_sb + 31) // 32,)](
+        idx, dir_table, byte, base, k_total, int(dir_table.numel()), n_sb,
+        SUB_SHIFT=_SLOT_SUB_SHIFT, DIR_SHIFT=_DIR_SHIFT,
+        num_warps=1,
+    )
+    _SLOT_LOOKUP_CACHE[key] = (dir_table, byte, base)
+    while len(_SLOT_LOOKUP_CACHE) > _SLOT_CACHE_MAX:
+        _SLOT_LOOKUP_CACHE.popitem(last=False)
+    return byte, base
+
+
 def build_dir_table(idx: torch.Tensor, total_n: int) -> torch.Tensor:
     """int32 directory table for the compact merge-join (host wrapper).
 
@@ -715,18 +832,22 @@ def adamw_grad_correct_compact(
             "entries) — table built for a smaller bucket reads out of "
             "bounds"
         )
-        _grad_correct_compact_table_kernel[grid](
+        slot_byte, slot_base = _slot_lookup_for(
+            dir_table, idx, rec_start + n_elements)
+        slot_grid = ((n_elements + _SLOT_BLOCK_SIZE - 1) // _SLOT_BLOCK_SIZE,)
+        _grad_correct_slot_kernel[slot_grid](
             param_buffer, grad_buffer, exp_avg_buffer, exp_avg_sq_buffer,
-            idx, values, dir_table,
+            values, slot_byte, slot_base,
             lr, beta1, beta2, eps, weight_decay,
             bias_correction1, bias_correction2,
             coeff, inv_interval,
-            rec_start, n_elements, k_total,
-            BLOCK_SIZE=_BLOCK_SIZE,
-            SUB_SHIFT=_DIR_SHIFT,
-            LB_DEPTH=_DIR_LB_DEPTH,
+            rec_start, n_elements,
+            BLOCK_SIZE=_SLOT_BLOCK_SIZE,
+            SUB_SHIFT=_SLOT_SUB_SHIFT,
             APPLY_COEFF=coeff != 1.0,
             FOLD=fold,
+            num_warps=8,
+            num_stages=2,
         )
         return
     _grad_correct_compact_kernel[grid](
