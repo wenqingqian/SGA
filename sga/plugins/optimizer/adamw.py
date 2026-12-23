@@ -99,7 +99,7 @@ _DIR_LB_DEPTH = _DIR_SHIFT + 1
 # `base_minus1[sb] = lower_bound(idx, sb*128) - 1`, so the global position of c
 # in idx/values is exactly `base_minus1[sb] + byte[c]` with no search loop.
 _SLOT_SUB_SHIFT = 7
-_SLOT_BLOCK_SIZE = 2048
+_SLOT_BLOCK_SIZE = 1024
 _SLOT_CACHE_MAX = 2
 _SLOT_LOOKUP_CACHE = OrderedDict()
 
