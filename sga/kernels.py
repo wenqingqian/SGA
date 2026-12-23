@@ -178,10 +178,13 @@ def pack_selected(grad: torch.Tensor, indices: torch.Tensor,
         f"pack_selected assumes < 2^31 bucket elements, got {grad.numel()}"
     )
     if _HAS_TRITON and grad.is_cuda:
-        grid = ((k + _CLIP_BLOCK_SIZE - 1) // _CLIP_BLOCK_SIZE,)
+        block_size = 2048 if k < 100000000 else 1024
+        num_warps = 16 if k < 100000000 else 8
+        grid = ((k + block_size - 1) // block_size,)
         _pack_kernel[grid](
             grad, indices, values, factor, k,
-            BLOCK_SIZE=_CLIP_BLOCK_SIZE, SCALE=factor != 1.0,
+            BLOCK_SIZE=block_size, SCALE=factor != 1.0,
+            num_warps=num_warps,
         )
     else:
         pack_selected_torch(grad, indices, values, factor)

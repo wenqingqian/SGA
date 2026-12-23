@@ -323,11 +323,15 @@ if _HAS_TRITON:
             grad = tl.where(found, grad * coeff, grad)
 
         if FOLD:
-            raw = tl.load(grad_ptr + offs, mask=valid, other=0.0)
+            raw = tl.load(grad_ptr + offs, mask=valid, other=0.0,
+                          eviction_policy="evict_first")
 
-        param = tl.load(param_ptr + offs, mask=write_mask, other=0.0)
-        m = tl.load(m_ptr + offs, mask=write_mask, other=0.0)
-        v = tl.load(v_ptr + offs, mask=write_mask, other=0.0)
+        param = tl.load(param_ptr + offs, mask=write_mask, other=0.0,
+                        eviction_policy="evict_first")
+        m = tl.load(m_ptr + offs, mask=write_mask, other=0.0,
+                    eviction_policy="evict_first")
+        v = tl.load(v_ptr + offs, mask=write_mask, other=0.0,
+                    eviction_policy="evict_first")
 
         m_new = beta1 * m + (1.0 - beta1) * grad
         v_new = beta2 * v + (1.0 - beta2) * grad * grad
@@ -335,13 +339,16 @@ if _HAS_TRITON:
         v_hat = v_new / bias_correction2
         update = weight_decay * param + m_hat / (tl.sqrt(v_hat) + eps)
 
-        tl.store(m_ptr + offs, m_new, mask=write_mask)
-        tl.store(v_ptr + offs, v_new, mask=write_mask)
+        tl.store(m_ptr + offs, m_new, mask=write_mask,
+                 eviction_policy="evict_first")
+        tl.store(v_ptr + offs, v_new, mask=write_mask,
+                 eviction_policy="evict_first")
         if FOLD:
             tl.store(grad_ptr + offs, raw * inv_interval,
-                     mask=valid & (~found))
+                     mask=valid & (~found), eviction_policy="evict_first")
         param = param - lr * update
-        tl.store(param_ptr + offs, param, mask=write_mask)
+        tl.store(param_ptr + offs, param, mask=write_mask,
+                 eviction_policy="evict_first")
 
     @triton.jit
     def _build_dir_table_kernel(
@@ -486,7 +493,8 @@ if _HAS_TRITON:
         valid = offs < n_elements
         coords = rec_start + offs
 
-        byte = tl.load(byte_ptr + coords, mask=valid, other=0)
+        byte_word = tl.load(byte_ptr + (coords >> 2), mask=valid, other=0)
+        byte = (byte_word >> ((coords & 3) * 8)) & 0xFF
         base = tl.load(base_ptr + (coords >> SUB_SHIFT), mask=valid, other=0)
         found = valid & (byte != 0)
         pos = base + byte.to(tl.int32)
@@ -834,10 +842,11 @@ def adamw_grad_correct_compact(
         )
         slot_byte, slot_base = _slot_lookup_for(
             dir_table, idx, rec_start + n_elements)
+        slot_byte_words = slot_byte.view(torch.int32)
         slot_grid = ((n_elements + _SLOT_BLOCK_SIZE - 1) // _SLOT_BLOCK_SIZE,)
         _grad_correct_slot_kernel[slot_grid](
             param_buffer, grad_buffer, exp_avg_buffer, exp_avg_sq_buffer,
-            values, slot_byte, slot_base,
+            values, slot_byte_words, slot_base,
             lr, beta1, beta2, eps, weight_decay,
             bias_correction1, bias_correction2,
             coeff, inv_interval,
